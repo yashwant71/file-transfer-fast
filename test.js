@@ -42,11 +42,11 @@ function postJSON(url, data) {
   });
 }
 
-function uploadDummyFile(url, name, size, content) {
+function uploadDummyFile(url, name, size, content, extraQuery) {
   return new Promise((resolve, reject) => {
-    const u = new URL(url + '/upload?name=' + encodeURIComponent(name) + '&size=' + size);
+    const u = new URL(url + '/upload?name=' + encodeURIComponent(name) + '&size=' + size + (extraQuery ? '&' + extraQuery : ''));
     const req = http.request({
-      hostname: u.hostname, port: u.port, path: u.pathname, method: 'POST',
+      hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': size }
     }, res => {
       let b = '';
@@ -293,5 +293,83 @@ describe('E2E tests', () => {
     // 9. Unregister devices
     await postJSON(SERVER_URL + '/unregister', { id: 'test_dev_pc' });
     await postJSON(SERVER_URL + '/unregister', { id: 'test_dev_phone' });
+  });
+
+  it('Preflight checks exact name + exact byte size at save destination', async () => {
+    const origRes = await fetchPage(SERVER_URL + '/dest-root');
+    const origRoot = JSON.parse(origRes.body).root;
+    const tmpRoot = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ft-preflight-'));
+    try {
+      const setRes = await postJSON(SERVER_URL + '/set-dest', { root: tmpRoot });
+      assert.equal(setRes.status, 200);
+
+      // Existing files at the exact save destination (including a subfolder)
+      fs.writeFileSync(path.join(tmpRoot, 'exact.bin'), '1234567890'); // 10 bytes
+      fs.writeFileSync(path.join(tmpRoot, 'diff.bin'), 'abc');         // 3 bytes
+      fs.mkdirSync(path.join(tmpRoot, 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, 'sub', 'nested.bin'), 'hello'); // 5 bytes
+
+      const res = await postJSON(SERVER_URL + '/preflight', {
+        files: [
+          { name: 'exact.bin', size: 10 },       // exact duplicate
+          { name: 'exact.bin', size: 11 },       // same name, different size -> NOT duplicate
+          { name: 'diff.bin', size: 99 },        // same name, different size -> NOT duplicate
+          { name: 'sub/nested.bin', size: 5 },   // exact duplicate in subfolder
+          { name: 'missing.bin', size: 42 }      // missing
+        ]
+      });
+      assert.equal(res.status, 200);
+      const pf = res.body;
+      assert.equal(pf.checkable, true);
+      assert.equal(pf.destination, tmpRoot);
+      assert.equal(pf.totalFiles, 5);
+      assert.equal(pf.duplicateCount, 2);
+      assert.equal(pf.duplicateSize, 15);
+      assert.deepEqual(pf.duplicates.map(d => d.idx), [0, 3]);
+      assert.equal(pf.differentSizeCount, 2);
+      assert.equal(pf.toSendCount, 3);
+      assert.deepEqual(pf.toSend.map(d => d.idx), [1, 2, 4]);
+
+      // Legacy /diff stays compatible
+      const diff = await postJSON(SERVER_URL + '/diff', [{ name: 'exact.bin', size: 10 }, { name: 'new.bin', size: 1 }]);
+      assert.equal(diff.body.existCount, 1);
+      assert.equal(diff.body.missingCount, 1);
+      assert.equal(diff.body.missing[0].name, 'new.bin');
+
+      // Server-side skip guard: exact duplicate is NOT overwritten, different size IS overwritten
+      const skipRes = await uploadDummyFile(SERVER_URL, 'exact.bin', 10, 'XXXXXXXXXX', 'skipDuplicates=1');
+      assert.equal(skipRes.status, 200);
+      assert.ok(skipRes.body.includes('Skipped:'), 'Expected Skipped response');
+      assert.equal(fs.readFileSync(path.join(tmpRoot, 'exact.bin'), 'utf8'), '1234567890');
+
+      const overwriteRes = await uploadDummyFile(SERVER_URL, 'exact.bin', 11, 'ABCDEFGHIJK', 'skipDuplicates=1');
+      assert.equal(overwriteRes.status, 200);
+      assert.ok(overwriteRes.body.includes('Saved:'), 'Expected Saved response');
+      assert.equal(fs.readFileSync(path.join(tmpRoot, 'exact.bin'), 'utf8'), 'ABCDEFGHIJK');
+    } finally {
+      await postJSON(SERVER_URL + '/set-dest', { root: origRoot });
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Preflight reports non-scannable receiver for remote device target', async () => {
+    await postJSON(SERVER_URL + '/register', { id: 'pf_remote', name: 'Phone', isHost: false });
+    const pf = await postJSON(SERVER_URL + '/preflight', {
+      targetDeviceId: 'pf_remote',
+      files: [{ name: 'a.bin', size: 1 }]
+    });
+    assert.equal(pf.body.checkable, false);
+    assert.equal(pf.body.duplicateCount, 0);
+    assert.equal(pf.body.toSendCount, 1);
+    await postJSON(SERVER_URL + '/unregister', { id: 'pf_remote' });
+  });
+
+  it('Both UIs render the upfront preflight review section', async () => {
+    const sender = await fetchPage(SERVER_URL + '/');
+    assert.ok(sender.body.includes('id="preflightBox"'), 'Missing sender preflight section');
+    assert.ok(sender.body.includes('id="startSendBtn"'), 'Missing explicit start button');
+    const devices = await fetchPage(SERVER_URL + '/devices-ui');
+    assert.ok(devices.body.includes('id="preflightStep"'), 'Missing devices preflight section');
+    assert.ok(devices.body.includes('id="pfSkipDup"'), 'Missing skip-duplicates toggle');
   });
 });

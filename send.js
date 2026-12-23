@@ -5,6 +5,7 @@ const path = require('path');
 
 const SERVER = process.argv[2] || 'http://192.168.137.1:8001';
 const FOLDER = process.argv[3];
+const SKIP_DUPLICATES = !process.argv.includes('--all');
 
 if (!FOLDER) {
   console.log('Usage: node send.js <server-url> <folder-path>');
@@ -68,7 +69,7 @@ function httpRequest(url, method, data) {
 function uploadFile(name, size, filePath) {
   return new Promise((resolve, reject) => {
     const fileStream = fs.createReadStream(filePath);
-    const u = new URL(SERVER + '/upload?name=' + encodeURIComponent(name) + '&size=' + size);
+    const u = new URL(SERVER + '/upload?name=' + encodeURIComponent(name) + '&size=' + size + '&skipDuplicates=' + (SKIP_DUPLICATES ? '1' : '0'));
     const req = http.request({
       hostname: u.hostname,
       port: u.port,
@@ -98,22 +99,25 @@ async function main() {
 
   console.log('');
   console.log('=== SERVER STATUS ===');
-  console.log('Already on server: ' + diff.existCount + ' files');
-  console.log('Missing:           ' + diff.missingCount + ' files (' + fmtBytes(diff.missingSize) + ')');
+  console.log('Destination:       ' + (diff.destination || 'server save folder'));
+  console.log('Duplicate rule:    same relative path + exact byte size (MB/bytes)');
+  console.log('Duplicates:        ' + diff.existCount + ' files (' + fmtBytes(diff.duplicateSize || 0) + ') — ' + (SKIP_DUPLICATES ? 'will be skipped' : 'will be sent (--all)'));
+  console.log('To send:           ' + (SKIP_DUPLICATES ? diff.missingCount : files.length) + ' files (' + fmtBytes(SKIP_DUPLICATES ? diff.missingSize : totalSize) + ')');
   console.log('');
 
-  if (diff.missingCount === 0) {
-    console.log('All files already on server. Nothing to send!');
+  const toSend = SKIP_DUPLICATES ? diff.missing : files;
+  if (SKIP_DUPLICATES && diff.missingCount === 0) {
+    console.log('All files already at destination. Nothing to send! (use --all to overwrite)');
     return;
   }
 
-  console.log('=== SENDING MISSING FILES ===');
+  console.log('=== SENDING ' + (SKIP_DUPLICATES ? 'MISSING' : 'ALL') + ' FILES ===');
   let sent = 0, failed = 0, sentBytes = 0;
 
-  for (let i = 0; i < diff.missing.length; i++) {
-    const f = diff.missing[i];
-    const pct = Math.round(((i + 1) / diff.missing.length) * 100);
-    process.stdout.write('\r[' + pct + '%] (' + (i+1) + '/' + diff.missing.length + ') ' + f.name.substring(0, 70).padEnd(70));
+  for (let i = 0; i < toSend.length; i++) {
+    const f = toSend[i];
+    const pct = Math.round(((i + 1) / toSend.length) * 100);
+    process.stdout.write('\r[' + pct + '%] (' + (i+1) + '/' + toSend.length + ') ' + f.name.substring(0, 70).padEnd(70));
 
     try {
       await uploadFile(f.name, f.size, f.fullPath);
@@ -128,7 +132,7 @@ async function main() {
   console.log('\n');
   console.log('=== DONE ===');
   console.log('Sent:   ' + sent + ' files (' + fmtBytes(sentBytes) + ')');
-  console.log('Skipped: ' + diff.existCount + ' files (already on server)');
+  console.log('Skipped: ' + (SKIP_DUPLICATES ? diff.existCount : 0) + ' files (exact duplicates at destination)');
   console.log('Failed:  ' + failed + ' files');
 }
 

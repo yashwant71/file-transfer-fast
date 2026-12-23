@@ -298,6 +298,24 @@ function markTransferDelivered(deviceId, transferId) {
   }
 }
 
+function markTransferFileDone(transfer, filename, fsize, isSendingToRemote) {
+  if (!transfer) return;
+  if (!transfer.uploadedFiles) transfer.uploadedFiles = [];
+  const at = transfer.uploadedFiles.findIndex(x => x.name === filename);
+  if (at >= 0) transfer.uploadedFiles[at] = { name: filename, size: fsize };
+  else transfer.uploadedFiles.push({ name: filename, size: fsize });
+  // Use unique-name count for completion (retry of same file should not advance it)
+  const uniq = new Set(transfer.uploadedFiles.map(x => x.name)).size;
+  const needed = (transfer.files || []).length;
+  if (uniq >= needed) {
+    transfer.receivedBytes = (transfer.files || []).reduce((s, f) => s + (f.size || 0), 0);
+    transfer.status = isSendingToRemote ? 'ready' : 'completed';
+    transfer.completedAt = Date.now();
+    addLog('Transfer ' + (isSendingToRemote ? 'ready for download' : 'completed') + ': ' + uniq + '/' + needed + ' files', 'info');
+    try { sseBroadcastTransfers(); } catch(e) {}
+  }
+}
+
 function addLog(msg, type = 'info', size = 0, dedupKey = '') {
   const entry = { time: new Date().toLocaleTimeString(), msg, type, size, dedupKey };
   logEvents.push(entry);
@@ -356,6 +374,93 @@ function getFolderFileHash(dirPath) {
   return names;
 }
 
+// --- Upfront duplicate check at the exact receiver save destination ---
+// A file is a duplicate ONLY when the same relative path exists there AND
+// its exact byte size matches (full size / MB, not just the name).
+function resolvePreflightTarget(targetDeviceId) {
+  if (targetDeviceId) {
+    const target = devices.get(targetDeviceId);
+    if (target && !target.isHost) {
+      return {
+        checkable: false,
+        destination: 'Downloads / picked folder on ' + target.name,
+        note: 'Receiver device storage is not accessible from this PC — duplicates cannot be checked upfront for this target.'
+      };
+    }
+  }
+  return { checkable: true, destination: saveDir, note: '' };
+}
+
+function safeRelativeSavePath(name) {
+  const clean = String(name || '').replace(/\\/g, '/');
+  if (!clean || clean.length > 500 || clean.includes('..')) return null;
+  const rel = clean.split('/').filter(Boolean).map(seg => seg.replace(/[<>:"|?*]/g, '_')).join(path.sep);
+  return rel || null;
+}
+
+async function computePreflight(files, targetDeviceId) {
+  const list = Array.isArray(files) ? files : [];
+  const target = resolvePreflightTarget(targetDeviceId);
+  const duplicates = [];
+  const differentSize = [];
+  const toSend = [];
+  let totalSize = 0, duplicateSize = 0, differentSizeBytes = 0;
+
+  for (let i = 0; i < list.length; i += 200) {
+    const batch = list.slice(i, i + 200);
+    await Promise.all(batch.map(async (f, offset) => {
+      const idx = i + offset;
+      const size = Number(f.size) || 0;
+      totalSize += size;
+      if (!target.checkable) {
+        toSend.push({ idx, name: f.name, size });
+        return;
+      }
+      const rel = safeRelativeSavePath(f.name);
+      if (!rel) {
+        toSend.push({ idx, name: f.name, size });
+        return;
+      }
+      try {
+        const st = await fs.promises.stat(path.join(saveDir, rel));
+        if (st.isFile() && st.size === size) {
+          duplicates.push({ idx, name: f.name, size, existingSize: st.size });
+          duplicateSize += size;
+        } else {
+          differentSize.push({ idx, name: f.name, size, existingSize: st.isFile() ? st.size : -1 });
+          differentSizeBytes += size;
+          toSend.push({ idx, name: f.name, size });
+        }
+      } catch(e) {
+        toSend.push({ idx, name: f.name, size });
+      }
+    }));
+  }
+
+  duplicates.sort((a, b) => a.idx - b.idx);
+  differentSize.sort((a, b) => a.idx - b.idx);
+  toSend.sort((a, b) => a.idx - b.idx);
+
+  return {
+    checkedAt: Date.now(),
+    destination: target.destination,
+    checkable: target.checkable,
+    note: target.note,
+    rule: 'Same relative path + exact byte size (bytes / MB)',
+    totalFiles: list.length,
+    totalSize,
+    duplicates,
+    duplicateCount: duplicates.length,
+    duplicateSize,
+    differentSize,
+    differentSizeCount: differentSize.length,
+    differentSizeBytes,
+    toSend,
+    toSendCount: toSend.length,
+    toSendSize: toSend.reduce((s, f) => s + (Number(f.size) || 0), 0)
+  };
+}
+
 const senderHtml = `<!DOCTYPE html>
 <html>
 <head>
@@ -388,6 +493,18 @@ const senderHtml = `<!DOCTYPE html>
     .info-row { display: flex; justify-content: space-between; margin-top: 4px; font-size: 12px; color: #888; }
     .status { margin-top: 6px; font-size: 13px; min-height: 1.2rem; color: #fff; }
     .file-info { margin-top: 8px; font-size: 12px; color: #aaa; }
+    .pf-panel { margin-top: 10px; border: 1px solid #444; border-radius: 4px; padding: 10px; display: none; }
+    .pf-panel.active { display: block; }
+    .pf-head { font-size: 13px; font-weight: 700; margin-bottom: 4px; }
+    .pf-dest { font-size: 12px; color: #aaa; word-break: break-all; padding-bottom: 6px; border-bottom: 1px solid #222; margin-bottom: 6px; }
+    .pf-box { border: 1px solid #333; border-radius: 4px; padding: 8px; margin: 8px 0; font-size: 12px; }
+    .pf-line { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; color: #ddd; }
+    .pf-line span:last-child { white-space: nowrap; font-weight: 600; }
+    .pf-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #ddd; cursor: pointer; margin: 6px 0; }
+    .pf-toggle input { width: 15px; height: 15px; accent-color: #fff; cursor: pointer; }
+    .pf-note { font-size: 11px; color: #999; margin: 6px 0; line-height: 1.4; }
+    .pf-actions { display: flex; gap: 8px; margin-top: 8px; }
+    .pf-actions .btn, .pf-actions .ghost { flex: 1; }
     .logs-section { margin-top: 12px; border-top: 1px solid #222; padding-top: 8px; }
     .log-tabs { display: flex; gap: 12px; margin-bottom: 6px; }
     .log-tab { padding: 2px 0; font-size: 12px; cursor: pointer; border: none; color: #666; background: none; border-bottom: 1px solid transparent; }
@@ -486,6 +603,18 @@ const senderHtml = `<!DOCTYPE html>
     <button class="btn" id="resendBtn" style="display:none">Send more</button>
   </div>
   <div class="file-info" id="fileInfo"></div>
+  <div class="pf-panel" id="preflightBox">
+    <div class="pf-head">Check before sending</div>
+    <div class="pf-dest" id="pfDest"></div>
+    <div id="pfSummary" style="font-size:12px;color:#888"></div>
+    <div class="pf-box" id="pfBreakdown"></div>
+    <label class="pf-toggle"><input type="checkbox" id="pfSkipDup" checked><span>Skip duplicates (same name + exact size / MB)</span></label>
+    <div class="pf-note" id="pfNote"></div>
+    <div class="pf-actions">
+      <button class="btn" id="startSendBtn">Start sending</button>
+      <button class="ghost" id="pfCancelBtn">Cancel</button>
+    </div>
+  </div>
   <div class="progress-wrap" id="progressWrap">
     <div class="bar-bg"><div class="bar-fill" id="barFill"></div></div>
     <div class="info-row">
@@ -609,6 +738,15 @@ const devicesHtml = `<!DOCTYPE html>
     .panel.over { border-color: #fff; }
     .row { display: flex; gap: 8px; }
     .row .btn, .row .ghost { flex: 1; }
+    .pf-title { font-size: 13px; font-weight: 700; margin-bottom: 4px; }
+    .pf-dest { font-size: 12px; color: #aaa; word-break: break-all; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #222; }
+    .pf-box { border: 1px solid #333; border-radius: 4px; padding: 8px; margin: 8px 0; font-size: 12px; }
+    .pf-line { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; color: #ddd; }
+    .pf-line span:last-child { white-space: nowrap; font-weight: 600; }
+    .pf-line.dup span:last-child { color: #fff; }
+    .pf-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #ddd; cursor: pointer; margin: 6px 0; }
+    .pf-toggle input { width: 15px; height: 15px; accent-color: #fff; cursor: pointer; }
+    .pf-note { font-size: 11px; color: #999; margin: 6px 0; line-height: 1.4; }
     #dropZone { border: none; padding: 0; margin: 0; }
     #saveRow { display: flex; gap: 8px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid #222; font-size: 13px; }
     #saveLabel { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
@@ -661,9 +799,18 @@ const devicesHtml = `<!DOCTYPE html>
         <button type="button" class="ghost" id="selectFolderBtn">Folder</button>
         <button type="button" class="ghost" id="selectFilesBtn">Files</button>
       </div>
-      <div id="readyStep" style="display:none">
-        <div id="readySummary" class="dim" style="margin-bottom:8px"></div>
-        <button type="button" class="btn" id="sendBtn" style="width:100%">Send</button>
+      <div id="preflightStep" style="display:none">
+        <div class="pf-title">Check before sending</div>
+        <div class="pf-dest" id="pfDest"></div>
+        <div class="dim" id="pfSummary"></div>
+        <div class="pf-box" id="pfBreakdown"></div>
+        <label class="pf-toggle"><input type="checkbox" id="pfSkipDup" checked><span>Skip duplicates (same name + exact size / MB)</span></label>
+        <div class="pf-note" id="pfNote"></div>
+        <div class="row"><button type="button" class="btn" id="sendBtn">Start sending</button></div>
+        <div class="row" style="margin-top:6px">
+          <button type="button" class="ghost" id="pfChangeBtn">Change files</button>
+          <button type="button" class="ghost" id="pfCancelBtn">Cancel</button>
+        </div>
       </div>
       <input type="file" id="folderInput" webkitdirectory multiple style="opacity:0;position:absolute;width:0;height:0">
       <input type="file" id="fileInput" multiple style="opacity:0;position:absolute;width:0;height:0">
@@ -1167,7 +1314,7 @@ const requestHandler = (req, res) => {
     req.on('data', c => body += c);
     req.on('end', () => {
       try {
-        const { targetDeviceId, files, senderId } = JSON.parse(body || '{}');
+        const { targetDeviceId, files, senderId, skippedCount, skippedBytes, skipDuplicates } = JSON.parse(body || '{}');
         const targetDevice = devices.get(targetDeviceId);
         if (!targetDevice) {
           addLog('QUEUE FAIL: target ' + targetDeviceId + ' not found', 'error');
@@ -1184,9 +1331,13 @@ const requestHandler = (req, res) => {
           targetDeviceId,
           targetDeviceName: targetDevice.name,
           files: files || [],
-          totalSize: total
+          totalSize: total,
+          skipDuplicates: !!skipDuplicates,
+          skippedCount: skippedCount || 0,
+          skippedBytes: skippedBytes || 0
         });
-        const logLine = 'Transfer queued: ' + (senderDevice?.name || 'Device') + ' (' + cleanIP(senderDevice?.ip||'') + ') -> ' + targetDevice.name + ' (' + cleanIP(targetDevice.ip) + ') id=' + transfer.id + ' ' + (files?.length||0) + ' files ' + fmtBytes(total) + ' status=' + transfer.status;
+        const logLine = 'Transfer queued: ' + (senderDevice?.name || 'Device') + ' (' + cleanIP(senderDevice?.ip||'') + ') -> ' + targetDevice.name + ' (' + cleanIP(targetDevice.ip) + ') id=' + transfer.id + ' ' + (files?.length||0) + ' files ' + fmtBytes(total) + ' status=' + transfer.status +
+          (skippedCount ? ' (skipped ' + skippedCount + ' duplicates, ' + fmtBytes(skippedBytes || 0) + ')' : '');
         addLog(logLine, 'info');
         console.log('[QUEUE] ' + logLine);
         if (files && files.length) {
@@ -1277,35 +1428,60 @@ const requestHandler = (req, res) => {
     return;
   }
 
+  // Upfront preflight: checks selected files against the exact receiver save destination.
+  // Duplicate = same relative path AND exact byte size (not just the name).
+  if (req.method === 'POST' && pathname === '/preflight') {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', async () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        const files = Array.isArray(parsed) ? parsed : (parsed.files || []);
+        const targetDeviceId = Array.isArray(parsed) ? null : parsed.targetDeviceId;
+        const result = await computePreflight(files, targetDeviceId);
+        console.log('[PREFLIGHT] checked=' + result.totalFiles + ' duplicates=' + result.duplicateCount +
+          ' (' + fmtBytes(result.duplicateSize) + ') toSend=' + result.toSendCount +
+          ' (' + fmtBytes(result.toSendSize) + ') @ ' + result.destination);
+        addLog('PREFLIGHT: ' + result.duplicateCount + ' duplicates (' + fmtBytes(result.duplicateSize) +
+          ') will be skipped, ' + result.toSendCount + ' to send (' + fmtBytes(result.toSendSize) + ') @ ' + result.destination, 'info');
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(result));
+      } catch(e) {
+        console.log('[PREFLIGHT] ERROR: ' + e.message);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ checkable: false, destination: saveDir, note: 'Check failed', totalFiles: 0, totalSize: 0,
+          duplicates: [], duplicateCount: 0, duplicateSize: 0, differentSize: [], differentSizeCount: 0, differentSizeBytes: 0,
+          toSend: [], toSendCount: 0, toSendSize: 0 }));
+      }
+    });
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/diff') {
     let body = '';
     req.on('data', c => body += c);
     req.on('end', async () => {
       try {
-        const files = JSON.parse(body);
-        const missing = [];
-        let existCount = 0, missingCount = 0;
+        const parsed = JSON.parse(body || '[]');
+        const files = Array.isArray(parsed) ? parsed : (parsed.files || []);
+        const targetDeviceId = Array.isArray(parsed) ? null : parsed.targetDeviceId;
+        const pf = await computePreflight(files, targetDeviceId);
+        const missing = pf.toSend.map(x => ({ name: x.name, size: x.size }));
 
-        async function checkFile(f) {
-          const savePath = path.join(saveDir, f.name.replace(/\//g, '\\'));
-          try {
-            const stat = await fs.promises.stat(savePath);
-            if (stat.size === f.size) { existCount++; return; }
-          } catch(e) {}
-          missingCount++;
-          missing.push(f);
-        }
-
-        // Check files in batches of 200 to avoid blocking
-        for (let i = 0; i < files.length; i += 200) {
-          const batch = files.slice(i, i + 200);
-          await Promise.all(batch.map(checkFile));
-        }
-
-        console.log('[DIFF] checked=' + files.length + ' exist=' + existCount + ' missing=' + missingCount);
-        addLog('DIFF: ' + existCount + ' exist, ' + missingCount + ' missing (' + fmtBytes(missing.reduce((s,f) => s + f.size, 0)) + ' to send)', 'info');
+        console.log('[DIFF] checked=' + pf.totalFiles + ' exist=' + pf.duplicateCount + ' missing=' + pf.toSendCount);
+        addLog('DIFF: ' + pf.duplicateCount + ' exist, ' + pf.toSendCount + ' missing (' + fmtBytes(pf.toSendSize) + ' to send)', 'info');
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ missing, existCount, missingCount, missingSize: missing.reduce((s,f) => s + f.size, 0) }));
+        res.end(JSON.stringify({
+          missing,
+          existCount: pf.duplicateCount,
+          missingCount: pf.toSendCount,
+          missingSize: pf.toSendSize,
+          duplicateCount: pf.duplicateCount,
+          duplicateSize: pf.duplicateSize,
+          differentSizeCount: pf.differentSizeCount,
+          destination: pf.destination,
+          checkable: pf.checkable
+        }));
       } catch(e) {
         console.log('[DIFF] ERROR: ' + e.message);
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1488,142 +1664,143 @@ const requestHandler = (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/upload') {
-    const filename = decodeURIComponent(url.searchParams.get('name') || 'unnamed');
-    const fileSize = parseInt(url.searchParams.get('size') || '0', 10);
-    const transferId = url.searchParams.get('transferId');
-
-    let foundTransfer = null;
-    if (transferId) {
-      for (const [_, list] of incomingTransfers) {
-        const t = list.find(x => x.id === transferId);
-        if (t) { foundTransfer = t; break; }
-      }
-    }
-
-    const targetDev = foundTransfer ? devices.get(foundTransfer.targetDeviceId) : null;
-    const isSendingToRemote = foundTransfer && targetDev && !targetDev.isHost;
-
-    // Safety: limit filename length and reject path traversal
-    if (filename.length > 500 || filename.includes('..')) {
-      res.writeHead(400); res.end('Invalid name'); return;
-    }
-
-    // Count body bytes for live progress (both chunked and single)
-    if (foundTransfer) {
-      if (typeof foundTransfer.receivedBytes !== 'number') foundTransfer.receivedBytes = 0;
-      req.on('data', (chunk) => { foundTransfer.receivedBytes += chunk.length; });
-    }
-
-    // --- Single (non-chunked) upload ---
-    let savePath;
-    if (isSendingToRemote) {
-      const transferDir = path.join(TRANSFERS_DIR, transferId);
-      if (!fs.existsSync(transferDir)) fs.mkdirSync(transferDir, { recursive: true });
-      savePath = path.join(transferDir, path.basename(filename));
-    } else {
-      savePath = path.join(saveDir, filename.replace(/\//g, '\\'));
-      const dir = path.dirname(savePath);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    }
-
-    setImmediate(() => console.log('[UPLOAD] Receiving: ' + filename + ' (' + fmtBytes(fileSize) + ')'));
-
-    // High performance write stream: 512KB buffer, no fsync on every write
-    const ws = fs.createWriteStream(savePath, {
-      highWaterMark: 512 * 1024,
-      flags: 'w'
+    handleUpload(req, res, url).catch(e => {
+      console.log('[UPLOAD] ERROR: ' + e.message);
+      if (!res.headersSent) { res.writeHead(500); res.end('Upload error: ' + e.message); }
     });
-    let uploadDone = false;
-    let uploadFailed = false;
-    function failOnce(fsize, reason, code) {
-      if (uploadFailed) return;
-      uploadFailed = true;
-      stats.failed++;
-      stats.failedBytes += fsize;
-      failedFiles.push({ file: filename, reason });
-      addLog('FAILED: ' + filename + ' - ' + reason, 'error', fsize);
-      try { ws.destroy(); } catch(e) {}
-      try { fs.unlinkSync(savePath); } catch(e) {}
-      if (!res.headersSent) { res.writeHead(code || 500); res.end(reason); }
-    }
-    ws.on('finish', () => {
-      uploadDone = true;
-      const fsize = parseInt(url.searchParams.get('size') || '0', 10);
-      if (!isSendingToRemote) {
-        stats.saved++;
-        stats.savedBytes += fsize;
-        addLog('SAVED: ' + filename + ' (' + fmtBytes(fsize) + ')', 'saved', fsize);
-      }
-      if (foundTransfer) {
-        if (!foundTransfer.uploadedFiles) foundTransfer.uploadedFiles = [];
-        // Dedupe by name so a client retry does not create a duplicate entry
-        // and fire the length >= files.length check too early.
-        const at = foundTransfer.uploadedFiles.findIndex(x => x.name === filename);
-        if (at >= 0) foundTransfer.uploadedFiles[at] = { name: filename, size: fsize };
-        else foundTransfer.uploadedFiles.push({ name: filename, size: fsize });
-        // Use unique-name count for completion (retry of same file should not advance it)
-        const uniq = new Set(foundTransfer.uploadedFiles.map(x => x.name)).size;
-        const needed = (foundTransfer.files || []).length;
-        if (uniq >= needed) {
-          // Ensure 100% on completion even if chunk counting drifted
-          foundTransfer.receivedBytes = (foundTransfer.files || []).reduce((s,f)=>s+(f.size||0), 0);
-          foundTransfer.status = isSendingToRemote ? 'ready' : 'completed';
-          foundTransfer.completedAt = Date.now();
-          addLog('Transfer ' + (isSendingToRemote ? 'ready for download' : 'completed') + ': ' + uniq + '/' + needed + ' files', 'info');
-          try { sseBroadcastTransfers(); } catch(e) {}
-          try { sseBroadcastTransfers(); } catch(e) {}
-          try { sseBroadcastTransfers(); } catch(e) {}
-          try { sseBroadcastTransfers(); } catch(e) {}
-          try { sseBroadcastTransfers(); } catch(e) {}
-          try { sseBroadcastTransfers(); } catch(e) {}
-          try { sseBroadcastTransfers(); } catch(e) {}
-        }
-      }
-      if (!res.headersSent) { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('Saved: ' + filename); }
-    });
-
-    req.on('error', (err) => {
-      if (uploadDone || uploadFailed) return;
-      const fsize = parseInt(url.searchParams.get('size') || '0', 10);
-      failOnce(fsize, err.message, 500);
-    });
-
-    ws.on('error', (err) => {
-      if (uploadDone || uploadFailed) return;
-      const fsize = parseInt(url.searchParams.get('size') || '0', 10);
-      failOnce(fsize, 'WRITE ERROR: ' + err.message, 500);
-    });
-
-    // Clean partial file on abort/close — do not send 499 here (would race with normal finish)
-    req.on('aborted', () => {
-      if (uploadDone || uploadFailed) return;
-      try { ws.destroy(); } catch(e) {}
-      try { fs.unlinkSync(savePath); } catch(e) {}
-    });
-    req.on('close', () => {
-      if (uploadDone || uploadFailed) return;
-      setTimeout(() => {
-        if (uploadDone || uploadFailed) return;
-        if (res.writableEnded || res.headersSent) return;
-        try {
-          if (fs.existsSync(savePath)) {
-            const st = fs.statSync(savePath);
-            const expect = parseInt(url.searchParams.get('size') || '0', 10);
-            if (expect > 0 && st.size < expect) {
-              try { ws.destroy(); } catch(e) {}
-              try { fs.unlinkSync(savePath); } catch(e) {}
-            }
-          }
-        } catch(e) {}
-      }, 400);
-    });
-    req.pipe(ws, { end: true });
-
     return;
   }
 
   res.writeHead(404); res.end('Not found');
 };
+
+async function handleUpload(req, res, url) {
+  const filename = decodeURIComponent(url.searchParams.get('name') || 'unnamed');
+  const fileSize = parseInt(url.searchParams.get('size') || '0', 10);
+  const transferId = url.searchParams.get('transferId');
+  const skipDuplicates = url.searchParams.get('skipDuplicates') === '1';
+
+  let foundTransfer = null;
+  if (transferId) {
+    for (const [_, list] of incomingTransfers) {
+      const t = list.find(x => x.id === transferId);
+      if (t) { foundTransfer = t; break; }
+    }
+  }
+
+  const targetDev = foundTransfer ? devices.get(foundTransfer.targetDeviceId) : null;
+  const isSendingToRemote = foundTransfer && targetDev && !targetDev.isHost;
+
+  // Safety: limit filename length and reject path traversal
+  if (filename.length > 500 || filename.includes('..')) {
+    res.writeHead(400); res.end('Invalid name'); return;
+  }
+
+  let savePath;
+  if (isSendingToRemote) {
+    const transferDir = path.join(TRANSFERS_DIR, transferId);
+    if (!fs.existsSync(transferDir)) fs.mkdirSync(transferDir, { recursive: true });
+    savePath = path.join(transferDir, path.basename(filename));
+  } else {
+    savePath = path.join(saveDir, filename.replace(/\//g, '\\'));
+    const dir = path.dirname(savePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  }
+
+  // Server-side duplicate guard at the exact save path:
+  // only skip when same path AND exact byte size match. Different size -> overwrite.
+  if (skipDuplicates && !isSendingToRemote) {
+    try {
+      const existing = await fs.promises.stat(savePath);
+      if (existing.isFile() && existing.size === fileSize) {
+        stats.skipped++;
+        stats.skippedBytes += fileSize;
+        addLog('SKIP: ' + filename + ' (' + fmtBytes(fileSize) + ') - exact duplicate at destination', 'skip', fileSize);
+        markTransferFileDone(foundTransfer, filename, fileSize, isSendingToRemote);
+        req.resume(); // drain any in-flight body so keep-alive sockets stay clean
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'X-File-Status': 'skipped' });
+        res.end('Skipped: ' + filename);
+        return;
+      }
+    } catch(e) {}
+  }
+
+
+  // Count body bytes for live progress (both chunked and single)
+  if (foundTransfer) {
+    if (typeof foundTransfer.receivedBytes !== 'number') foundTransfer.receivedBytes = 0;
+    req.on('data', (chunk) => { foundTransfer.receivedBytes += chunk.length; });
+  }
+
+  setImmediate(() => console.log('[UPLOAD] Receiving: ' + filename + ' (' + fmtBytes(fileSize) + ')'));
+
+  // High performance write stream: 512KB buffer, no fsync on every write
+  const ws = fs.createWriteStream(savePath, {
+    highWaterMark: 512 * 1024,
+    flags: 'w'
+  });
+  let uploadDone = false;
+  let uploadFailed = false;
+  function failOnce(fsize, reason, code) {
+    if (uploadFailed) return;
+    uploadFailed = true;
+    stats.failed++;
+    stats.failedBytes += fsize;
+    failedFiles.push({ file: filename, reason });
+    addLog('FAILED: ' + filename + ' - ' + reason, 'error', fsize);
+    try { ws.destroy(); } catch(e) {}
+    try { fs.unlinkSync(savePath); } catch(e) {}
+    if (!res.headersSent) { res.writeHead(code || 500); res.end(reason); }
+  }
+  ws.on('finish', () => {
+    uploadDone = true;
+    const fsize = parseInt(url.searchParams.get('size') || '0', 10);
+    if (!isSendingToRemote) {
+      stats.saved++;
+      stats.savedBytes += fsize;
+      addLog('SAVED: ' + filename + ' (' + fmtBytes(fsize) + ')', 'saved', fsize);
+    }
+    markTransferFileDone(foundTransfer, filename, fsize, isSendingToRemote);
+    if (!res.headersSent) { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('Saved: ' + filename); }
+  });
+
+  req.on('error', (err) => {
+    if (uploadDone || uploadFailed) return;
+    const fsize = parseInt(url.searchParams.get('size') || '0', 10);
+    failOnce(fsize, err.message, 500);
+  });
+
+  ws.on('error', (err) => {
+    if (uploadDone || uploadFailed) return;
+    const fsize = parseInt(url.searchParams.get('size') || '0', 10);
+    failOnce(fsize, 'WRITE ERROR: ' + err.message, 500);
+  });
+
+  // Clean partial file on abort/close — do not send 499 here (would race with normal finish)
+  req.on('aborted', () => {
+    if (uploadDone || uploadFailed) return;
+    try { ws.destroy(); } catch(e) {}
+    try { fs.unlinkSync(savePath); } catch(e) {}
+  });
+  req.on('close', () => {
+    if (uploadDone || uploadFailed) return;
+    setTimeout(() => {
+      if (uploadDone || uploadFailed) return;
+      if (res.writableEnded || res.headersSent) return;
+      try {
+        if (fs.existsSync(savePath)) {
+          const st = fs.statSync(savePath);
+          const expect = parseInt(url.searchParams.get('size') || '0', 10);
+          if (expect > 0 && st.size < expect) {
+            try { ws.destroy(); } catch(e) {}
+            try { fs.unlinkSync(savePath); } catch(e) {}
+          }
+        }
+      } catch(e) {}
+    }, 400);
+  });
+  req.pipe(ws, { end: true });
+}
 
 const httpServer = http.createServer(requestHandler);
 

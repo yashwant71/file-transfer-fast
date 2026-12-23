@@ -47,6 +47,14 @@ var dbCancelBtn = document.getElementById('dbCancelBtn');
 var destBrowseBtn = document.getElementById('destBrowseBtn');
 var destLabel = document.getElementById('destLabel');
 var saveToLabel = document.getElementById('saveToLabel');
+var preflightBox = document.getElementById('preflightBox');
+var pfDest = document.getElementById('pfDest');
+var pfSummary = document.getElementById('pfSummary');
+var pfBreakdown = document.getElementById('pfBreakdown');
+var pfSkipDup = document.getElementById('pfSkipDup');
+var pfNote = document.getElementById('pfNote');
+var startSendBtn = document.getElementById('startSendBtn');
+var pfCancelBtn = document.getElementById('pfCancelBtn');
 
 // --- State ---
 var destPath = '';
@@ -64,6 +72,8 @@ var localFailedBytes = 0;
 var lastLogId = 0;
 var activeFilter = 'all';
 var allLogs = [];
+var preflight = null; // upfront duplicate check from receiver
+var skipDuplicates = true;
 
 // --- Helpers ---
 function fmtGB(b) {
@@ -221,9 +231,11 @@ function renderLogs() {
 
 function addLog(entry) {
   allLogs.push(entry);
-  if (entry.type === 'saved') { localSaved++; localSavedBytes += (entry.size || 0); }
-  else if (entry.type === 'skip') { localSkipped++; localSkippedBytes += (entry.size || 0); }
-  else if (entry.type === 'error') { localFailedCount++; localFailedBytes += (entry.size || 0); }
+  if (!entry._noCount) {
+    if (entry.type === 'saved') { localSaved++; localSavedBytes += (entry.size || 0); }
+    else if (entry.type === 'skip') { localSkipped++; localSkippedBytes += (entry.size || 0); }
+    else if (entry.type === 'error') { localFailedCount++; localFailedBytes += (entry.size || 0); }
+  }
   updateCounts();
   renderLogs();
 }
@@ -296,6 +308,8 @@ function setFiles(files) {
   renderSelectedPreview();
   stopBtn.style.display = 'none';
   transferActive = false;
+  preflight = null;
+  if (preflightBox) preflightBox.classList.remove('active');
   // Fresh selection → show Send, hide "send more"
   resendBtn.style.display = 'none';
   sendBtn.style.display = '';
@@ -523,6 +537,7 @@ dbUseBtn.addEventListener('click', function() {
   destLabel.textContent = display;
   persistDest();
   destBrowser.classList.remove('active');
+  if (preflightBox && preflightBox.classList.contains('active') && selectedFiles.length) startSend();
 });
 
 dbRootBtn.addEventListener('click', async function() {
@@ -543,6 +558,7 @@ dbRootBtn.addEventListener('click', async function() {
       if (saveToLabel) saveToLabel.textContent = 'Saves to ' + saveDir + ' \u2022 smart folder skip';
       addLocalSkipLog('Destination root changed to: ' + saveDir, 0);
       destBrowser.classList.remove('active');
+      if (preflightBox && preflightBox.classList.contains('active') && selectedFiles.length) startSend();
     } else {
       statusText.textContent = 'Error: ' + (result.error || 'Unknown');
       statusText.style.color = '#fff';
@@ -602,8 +618,124 @@ initSkipPanel();
   } catch(e) {}
 })();
 
-// --- Send files ---
-async function sendFiles(files) {
+// --- Upfront duplicate check at receiver save destination ---
+function buildUploadList() {
+  return selectedFiles.map(function(f) {
+    var relPath = f._relativePath || f.webkitRelativePath || f.name;
+    var uploadName = destPath ? destPath + '/' + relPath : relPath;
+    return { _file: f, name: uploadName, size: f.size };
+  }).filter(function(f) {
+    var lower = normalizePath(f.name).toLowerCase();
+    return lower.indexOf('.git/') === -1 && lower.indexOf('.git\\') === -1 && lower !== '.git';
+  }).sort(function(a, b) { return a.size - b.size; });
+}
+
+async function startSend() {
+  if (!selectedFiles.length || transferActive) return;
+  var list = buildUploadList();
+  if (!list.length) return;
+  // Reset counters/logs only when starting a fresh preflight review
+  failedWrap.classList.remove('active');
+  localSaved = 0; localSkipped = 0; localFailedCount = 0;
+  localSavedBytes = 0; localSkippedBytes = 0; localFailedBytes = 0;
+  allLogs = [];
+  updateCounts();
+  renderLogs();
+
+  preflightBox.classList.add('active');
+  sendBtn.style.display = 'none';
+  pfDest.textContent = 'Saves to: ' + (destPath ? saveDir + '\\' + destPath.split('/').join('\\') : saveDir + ' (root)');
+  pfSummary.textContent = 'Checking duplicates at receiver…';
+  pfBreakdown.innerHTML = '';
+  pfNote.textContent = '';
+  startSendBtn.disabled = true;
+  startSendBtn.textContent = 'Checking…';
+  try {
+    var resp = await fetch('/preflight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: list.map(function(f) { return { name: f.name, size: f.size }; }) })
+    });
+    preflight = await resp.json();
+    renderPreflight(list);
+  } catch(e) {
+    preflight = null;
+    var totalBytes = list.reduce(function(s, f) { return s + f.size; }, 0);
+    pfSummary.textContent = list.length + ' selected (' + fmtGB(totalBytes) + ')';
+    pfBreakdown.innerHTML = '<div class="pf-line"><span>Duplicate check</span><span>Failed</span></div>';
+    pfNote.textContent = 'Could not reach the receiver. No files will be skipped.';
+    startSendBtn.disabled = false;
+    startSendBtn.textContent = 'Start sending (' + list.length + ' files · ' + fmtGB(totalBytes) + ')';
+  }
+}
+
+function renderPreflight(list) {
+  if (!preflight || !list) return;
+  var pf = preflight;
+  var total = pf.totalFiles || 0, totalSize = pf.totalSize || 0;
+  var dupCount = pf.duplicateCount || 0, dupSize = pf.duplicateSize || 0;
+  var willSkip = skipDuplicates && pf.checkable;
+  var sendCount = willSkip ? (pf.toSendCount || 0) : total;
+  var sendSize = willSkip ? (pf.toSendSize || 0) : totalSize;
+
+  pfDest.textContent = 'Saves to: ' + (pf.destination || saveDir);
+  pfSummary.textContent = total + ' selected (' + fmtGB(totalSize) + ')';
+  pfBreakdown.innerHTML =
+    '<div class="pf-line"><span>Selected</span><span>' + total + ' files · ' + fmtGB(totalSize) + '</span></div>' +
+    '<div class="pf-line"><span>Duplicates (same name + exact size)</span><span>' + dupCount + ' files · ' + fmtGB(dupSize) + '</span></div>' +
+    '<div class="pf-line"><span>Duplicates action</span><span>' + (willSkip ? 'SKIP' : 'SEND ALL (overwrite)') + '</span></div>' +
+    (pf.differentSizeCount ? '<div class="pf-line"><span>Same name, different size</span><span>' + pf.differentSizeCount + ' files · will send</span></div>' : '') +
+    '<div class="pf-line"><span>Will actually send</span><span>' + sendCount + ' files · ' + fmtGB(sendSize) + '</span></div>';
+
+  var notes = [];
+  if (!pf.checkable) notes.push(pf.note || 'Receiver storage cannot be inspected; no duplicates will be skipped.');
+  else if (willSkip && dupCount) notes.push('Duplicate = same path AND exact byte size (MB/bytes). Those ' + dupCount + ' file(s) will be skipped, not uploaded.');
+  else if (!skipDuplicates) notes.push('Skip duplicates is OFF — all files will be sent, overwriting matching files.');
+  if (willSkip && sendCount === 0) notes.push('Everything already exists at the destination. Uncheck "Skip duplicates" to overwrite all.');
+  if (pf.differentSizeCount) notes.push('Same name with a different size is NOT a duplicate and will be sent.');
+  pfNote.textContent = notes.join(' ');
+
+  startSendBtn.disabled = (willSkip && sendCount === 0);
+  startSendBtn.textContent = (willSkip && sendCount === 0)
+    ? 'Nothing new to send'
+    : 'Start sending (' + sendCount + ' files · ' + fmtGB(sendSize) + ')';
+}
+
+if (pfSkipDup) pfSkipDup.addEventListener('change', function() {
+  skipDuplicates = pfSkipDup.checked;
+  renderPreflight(buildUploadList());
+});
+if (pfCancelBtn) pfCancelBtn.addEventListener('click', function() {
+  preflightBox.classList.remove('active');
+  sendBtn.style.display = '';
+});
+
+function executeSend() {
+  var full = buildUploadList();
+  var willSkip = !!(skipDuplicates && preflight && preflight.checkable && preflight.toSend);
+  var files = willSkip
+    ? preflight.toSend.map(function(x) { return full[x.idx]; }).filter(Boolean)
+    : full;
+  var skippedCount = willSkip ? (full.length - files.length) : 0;
+  var skippedBytes = skippedCount
+    ? full.reduce(function(s, f) { return s + f.size; }, 0) - files.reduce(function(s, f) { return s + f.size; }, 0)
+    : 0;
+  preflightBox.classList.remove('active');
+  sendFiles(files, { skipDuplicates: willSkip, skippedCount: skippedCount, skippedBytes: skippedBytes });
+}
+
+// --- Send files (only called after explicit "Start sending") ---
+async function sendFiles(files, options) {
+  options = options || {};
+  var willSkip = !!options.skipDuplicates;
+  var skippedCount = options.skippedCount || 0;
+  var skippedBytes = options.skippedBytes || 0;
+  if (skippedCount) {
+    localSkipped = skippedCount;
+    localSkippedBytes = skippedBytes;
+    addLog({ time: new Date().toLocaleTimeString(), msg: 'SKIP: ' + skippedCount + ' duplicates already at destination (' + fmtGB(skippedBytes) + ') — same name + exact size', type: 'skip', size: skippedBytes, dedupKey: 'preflight-skip', _noCount: true });
+    updateCounts();
+  }
   sendBtn.style.display = 'none';
   stopBtn.style.display = '';
   resendBtn.style.display = 'none';
@@ -611,60 +743,12 @@ async function sendFiles(files) {
   progressWrap.classList.add('active');
   barFill.style.width = '0%';
   pctText.textContent = '0%';
-  statusText.textContent = "Checking what's on server...";
+  statusText.textContent = 'Starting transfer...';
   statusText.style.color = '';
   transferActive = true;
   transferAbort = new AbortController();
 
-  var allFileList = files.map(function(f) {
-    var relPath = f._relativePath || f.webkitRelativePath || f.name;
-    var uploadName = destPath ? destPath + '/' + relPath : relPath;
-    return { _file: f, name: uploadName, size: f.size };
-  }).filter(function(f) {
-    var lower = normalizePath(f.name).toLowerCase();
-    return lower.indexOf('.git/') === -1 && lower.indexOf('.git\\') === -1 && lower !== '.git';
-  });
-
-  var missingFiles = allFileList;
-  try {
-    var diffResp = await fetch('/diff', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(allFileList.map(function(f) { return { name: f.name, size: f.size }; }))
-    });
-    var diff = await diffResp.json();
-    var existCount = diff.existCount || 0;
-    var missingSize = diff.missingSize || 0;
-    if (existCount > 0) {
-      var skippedBytes = allFileList.reduce(function(s, f) { return s + f.size; }, 0) - missingSize;
-      addLocalSkipLog('SKIP: ' + existCount + ' files already on server (' + fmtGB(skippedBytes) + ')', skippedBytes, 'diff-skip');
-    }
-    if (diff.missingCount === 0) {
-      statusText.innerHTML = '✅ All ' + allFileList.length + ' files already on server!';
-      statusText.style.color = '#fff';
-      stopBtn.style.display = 'none';
-      transferActive = false;
-      transferDone = true;
-      // Nothing to send → hide Send, offer next batch
-      sendBtn.style.display = 'none';
-      resendBtn.style.display = '';
-      resendBtn.textContent = 'Send more';
-      var sub0 = document.getElementById('subfolderList');
-      if (sub0) { sub0.style.display = 'none'; sub0.innerHTML = ''; }
-      return;
-    }
-    statusText.textContent = diff.missingCount + ' files to send (' + fmtGB(missingSize) + ')...';
-    missingFiles = diff.missing.map(function(mf) {
-      return allFileList.find(function(f) { return f.name === mf.name && f.size === mf.size; }) || null;
-    }).filter(Boolean);
-  } catch(e) {
-    statusText.textContent = 'Diff check failed, sending all files...';
-    missingFiles = allFileList;
-  }
-
-  // Sort small files first — keeps workers busy, better throughput
-  missingFiles.sort(function(a, b) { return a.size - b.size; });
-
+  var missingFiles = files.slice().sort(function(a, b) { return a.size - b.size; });
   var total = missingFiles.length;
   var completed = 0;
   var bytesTotal = missingFiles.reduce(function(s, f) { return s + f.size; }, 0);
@@ -776,7 +860,8 @@ async function sendFiles(files) {
       var item = missingFiles[idx++];
       item._loaded = 0;
       try {
-        var upUrl = '/upload?name=' + encodeURIComponent(item.name) + '&size=' + item.size;
+        var upUrl = '/upload?name=' + encodeURIComponent(item.name) + '&size=' + item.size +
+          '&skipDuplicates=' + (willSkip ? '1' : '0');
         var result = await uploadFileXHR(upUrl, item._file, item);
         item._loaded = 0;
         completed++;
@@ -881,7 +966,7 @@ async function sendFiles(files) {
       failedWrap.classList.remove('active');
       transferDone = false;
       sendBtn.style.display = '';
-      sendFiles(localFailed.map(function(f) { return f.file; }));
+      sendFiles(localFailed.map(function(f) { return f.file; }), { skipDuplicates: false });
     };
   }
   // Batch done → hide Send for good, show "Send more" to start a fresh batch.
@@ -896,17 +981,8 @@ async function sendFiles(files) {
 
 sendBtn.addEventListener('click', function() {
   if (!selectedFiles.length) return;
-  startSend();
+  startSend(); // runs preflight review only — upload starts on "Start sending"
 });
-
-function startSend() {
-  failedWrap.classList.remove('active');
-  localSaved = 0; localSkipped = 0; localFailedCount = 0;
-  localSavedBytes = 0; localSkippedBytes = 0; localFailedBytes = 0;
-  allLogs = [];
-  updateCounts();
-  renderLogs();
-  sendFiles(selectedFiles);
-}
+if (startSendBtn) startSendBtn.addEventListener('click', executeSend);
 
 })();
