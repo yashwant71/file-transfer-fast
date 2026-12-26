@@ -368,8 +368,67 @@ describe('E2E tests', () => {
     const sender = await fetchPage(SERVER_URL + '/');
     assert.ok(sender.body.includes('id="preflightBox"'), 'Missing sender preflight section');
     assert.ok(sender.body.includes('id="startSendBtn"'), 'Missing explicit start button');
+    assert.ok(sender.body.includes('id="destResetBtn"'), 'Missing sender reset button');
+    assert.ok(sender.body.includes('id="pfEta"'), 'Missing sender ETA element');
     const devices = await fetchPage(SERVER_URL + '/devices-ui');
     assert.ok(devices.body.includes('id="preflightStep"'), 'Missing devices preflight section');
     assert.ok(devices.body.includes('id="pfSkipDup"'), 'Missing skip-duplicates toggle');
+    assert.ok(devices.body.includes('id="saveResetBtn"'), 'Missing devices reset button');
+    assert.ok(devices.body.includes('id="pfEta"'), 'Missing devices ETA element');
+  });
+
+  it('Prefs persist destPath and reset cleanly', async () => {
+    const orig = await fetchPage(SERVER_URL + '/prefs');
+    assert.equal(orig.status, 200);
+    const origData = JSON.parse(orig.body);
+    try {
+      const save = await postJSON(SERVER_URL + '/prefs', { destPath: 'Photos/Trip', lastSpeedBps: 25000000 });
+      assert.equal(save.status, 200);
+      assert.equal(save.body.destPath, 'Photos/Trip');
+      const readBack = await fetchPage(SERVER_URL + '/dest-root');
+      const rb = JSON.parse(readBack.body);
+      assert.equal(rb.destPath, 'Photos/Trip');
+      const reset = await postJSON(SERVER_URL + '/prefs/reset', { resetRoot: true });
+      assert.equal(reset.status, 200);
+      assert.equal(reset.body.destPath, '');
+    } finally {
+      if (origData.saveDir) await postJSON(SERVER_URL + '/set-dest', { root: origData.saveDir, destPath: origData.destPath || '' });
+    }
+  });
+
+  it('Remote receiver preflight checks duplicates on the receiver side', async () => {
+    await postJSON(SERVER_URL + '/register', { id: 'pf_rx_dev', name: 'Phone RX', isHost: false });
+    const pfPromise = postJSON(SERVER_URL + '/preflight', {
+      targetDeviceId: 'pf_rx_dev',
+      files: [
+        { name: 'same.jpg', size: 100 },
+        { name: 'new.jpg', size: 200 }
+      ]
+    });
+    // Simulate receiver polling and returning exact duplicate index 0 from its own folder
+    let polled = [];
+    for (let i = 0; i < 20; i++) {
+      const r = await fetchPage(SERVER_URL + '/preflight-poll?deviceId=pf_rx_dev');
+      polled = JSON.parse(r.body);
+      if (polled.length) break;
+      await new Promise(res => setTimeout(res, 50));
+    }
+    assert.equal(polled.length, 1, 'Expected 1 pending preflight request');
+    await postJSON(SERVER_URL + '/preflight-result', {
+      reqId: polled[0].reqId,
+      checkable: true,
+      destination: 'Folder: Camera (on Phone RX)',
+      duplicateIndices: [0],
+      differentSizeIndices: []
+    });
+    const pf = await pfPromise;
+    assert.equal(pf.status, 200);
+    assert.equal(pf.body.checkable, true);
+    assert.equal(pf.body.duplicateCount, 1);
+    assert.equal(pf.body.duplicateSize, 100);
+    assert.equal(pf.body.toSendCount, 1);
+    assert.equal(pf.body.toSendSize, 200);
+    assert.equal(pf.body.destination, 'Folder: Camera (on Phone RX)');
+    await postJSON(SERVER_URL + '/unregister', { id: 'pf_rx_dev' });
   });
 });

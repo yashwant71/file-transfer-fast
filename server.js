@@ -63,9 +63,50 @@ if (PARENT_PID) {
 
 let activePin = null;
 const LIVE_WRAPPER_URL = process.env.LIVE_WRAPPER_URL || 'https://live-site-pi.vercel.app';
-let saveDir = path.join(os.homedir(), 'File Transfer');
+const DEFAULT_SAVE_DIR = path.join(os.homedir(), 'File Transfer');
+const PREFS_FILE = path.join(os.homedir(), '.file-transfer-prefs.json');
+let saveDir = DEFAULT_SAVE_DIR;
+let savedDestPath = '';
+let lastMeasuredSpeedBps = 0;
+let devicePrefs = {};
+
+function loadPrefs() {
+  try {
+    if (!fs.existsSync(PREFS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8') || '{}');
+    if (raw.saveDir && typeof raw.saveDir === 'string') {
+      const resolved = path.resolve(raw.saveDir);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        saveDir = resolved;
+      }
+    }
+    if (typeof raw.destPath === 'string') savedDestPath = raw.destPath;
+    if (typeof raw.lastSpeedBps === 'number' && raw.lastSpeedBps > 0) lastMeasuredSpeedBps = raw.lastSpeedBps;
+    if (raw.devices && typeof raw.devices === 'object') devicePrefs = raw.devices;
+  } catch(e) {}
+}
+
+function savePrefs() {
+  try {
+    fs.writeFileSync(PREFS_FILE, JSON.stringify({
+      saveDir,
+      destPath: savedDestPath,
+      lastSpeedBps: lastMeasuredSpeedBps,
+      devices: devicePrefs
+    }, null, 2), 'utf8');
+  } catch(e) {}
+}
+
+loadPrefs();
+
+function getEffectiveDest() {
+  if (!savedDestPath) return saveDir;
+  const rel = safeRelativeSavePath(savedDestPath);
+  return rel ? path.join(saveDir, rel) : saveDir;
+}
+
 const CERT_DIR = path.join(__dirname, '.cert');
-const TRANSFERS_DIR = path.join(saveDir, '.transfers');
+const TRANSFERS_DIR = path.join(DEFAULT_SAVE_DIR, '.transfers');
 if (!fs.existsSync(saveDir)) fs.mkdirSync(saveDir, { recursive: true });
 if (!fs.existsSync(CERT_DIR)) fs.mkdirSync(CERT_DIR, { recursive: true });
 if (!fs.existsSync(TRANSFERS_DIR)) fs.mkdirSync(TRANSFERS_DIR, { recursive: true });
@@ -377,76 +418,70 @@ function getFolderFileHash(dirPath) {
 // --- Upfront duplicate check at the exact receiver save destination ---
 // A file is a duplicate ONLY when the same relative path exists there AND
 // its exact byte size matches (full size / MB, not just the name).
+const pendingPreflightRequests = new Map(); // reqId -> { targetDeviceId, files, resolve, timer, createdAt }
+const devicePreflightQueues = new Map();    // deviceId -> [{ reqId, files }]
+
+function sseBroadcastEvent(payload) {
+  const msg = 'data: ' + JSON.stringify(payload) + '\n\n';
+  for (const client of sseClients) {
+    try { client.write(msg); } catch(e) { sseClients.delete(client); }
+  }
+}
+
 function resolvePreflightTarget(targetDeviceId) {
   if (targetDeviceId) {
     const target = devices.get(targetDeviceId);
     if (target && !target.isHost) {
       return {
+        isRemote: true,
+        target,
         checkable: false,
         destination: 'Downloads / picked folder on ' + target.name,
-        note: 'Receiver device storage is not accessible from this PC — duplicates cannot be checked upfront for this target.'
+        note: 'Receiver device storage is not accessible yet — make sure the receiver has this page open and a folder selected.'
       };
     }
   }
-  return { checkable: true, destination: saveDir, note: '' };
+  return { isRemote: false, checkable: true, destination: getEffectiveDest(), note: '' };
 }
 
 function safeRelativeSavePath(name) {
-  const clean = String(name || '').replace(/\\/g, '/');
+  const clean = String(name || '').replace(/\\/g, '/').replace(/^\/+/, '');
   if (!clean || clean.length > 500 || clean.includes('..')) return null;
   const rel = clean.split('/').filter(Boolean).map(seg => seg.replace(/[<>:"|?*]/g, '_')).join(path.sep);
   return rel || null;
 }
 
-async function computePreflight(files, targetDeviceId) {
-  const list = Array.isArray(files) ? files : [];
-  const target = resolvePreflightTarget(targetDeviceId);
+function buildPreflightSummary({ destination, checkable, note, list, dupIdxSet, diffMap }) {
   const duplicates = [];
   const differentSize = [];
   const toSend = [];
   let totalSize = 0, duplicateSize = 0, differentSizeBytes = 0;
 
-  for (let i = 0; i < list.length; i += 200) {
-    const batch = list.slice(i, i + 200);
-    await Promise.all(batch.map(async (f, offset) => {
-      const idx = i + offset;
-      const size = Number(f.size) || 0;
-      totalSize += size;
-      if (!target.checkable) {
-        toSend.push({ idx, name: f.name, size });
-        return;
-      }
-      const rel = safeRelativeSavePath(f.name);
-      if (!rel) {
-        toSend.push({ idx, name: f.name, size });
-        return;
-      }
-      try {
-        const st = await fs.promises.stat(path.join(saveDir, rel));
-        if (st.isFile() && st.size === size) {
-          duplicates.push({ idx, name: f.name, size, existingSize: st.size });
-          duplicateSize += size;
-        } else {
-          differentSize.push({ idx, name: f.name, size, existingSize: st.isFile() ? st.size : -1 });
-          differentSizeBytes += size;
-          toSend.push({ idx, name: f.name, size });
-        }
-      } catch(e) {
-        toSend.push({ idx, name: f.name, size });
-      }
-    }));
+  for (let idx = 0; idx < list.length; idx++) {
+    const f = list[idx];
+    const size = Number(f.size) || 0;
+    totalSize += size;
+    if (!checkable) {
+      toSend.push({ idx, name: f.name, size });
+    } else if (dupIdxSet.has(idx)) {
+      duplicates.push({ idx, name: f.name, size, existingSize: size });
+      duplicateSize += size;
+    } else if (diffMap && diffMap.has(idx)) {
+      differentSize.push({ idx, name: f.name, size, existingSize: diffMap.get(idx) });
+      differentSizeBytes += size;
+      toSend.push({ idx, name: f.name, size });
+    } else {
+      toSend.push({ idx, name: f.name, size });
+    }
   }
-
-  duplicates.sort((a, b) => a.idx - b.idx);
-  differentSize.sort((a, b) => a.idx - b.idx);
-  toSend.sort((a, b) => a.idx - b.idx);
 
   return {
     checkedAt: Date.now(),
-    destination: target.destination,
-    checkable: target.checkable,
-    note: target.note,
+    destination,
+    checkable,
+    note: note || '',
     rule: 'Same relative path + exact byte size (bytes / MB)',
+    estimatedSpeedBps: lastMeasuredSpeedBps || 0,
     totalFiles: list.length,
     totalSize,
     duplicates,
@@ -459,6 +494,82 @@ async function computePreflight(files, targetDeviceId) {
     toSendCount: toSend.length,
     toSendSize: toSend.reduce((s, f) => s + (Number(f.size) || 0), 0)
   };
+}
+
+function requestRemotePreflight(target, list) {
+  return new Promise((resolve) => {
+    const reqId = 'pf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    const timeoutMs = 6000;
+    const timer = setTimeout(() => {
+      pendingPreflightRequests.delete(reqId);
+      const q = devicePreflightQueues.get(target.id);
+      if (q) {
+        const idx = q.findIndex(x => x.reqId === reqId);
+        if (idx >= 0) q.splice(idx, 1);
+      }
+      resolve(buildPreflightSummary({
+        destination: 'Downloads / picked folder on ' + target.name,
+        checkable: false,
+        note: target.name + ' did not reply in time. Make sure its page is open and a save folder is picked to skip duplicates.',
+        list,
+        dupIdxSet: new Set(),
+        diffMap: new Map()
+      }));
+    }, timeoutMs);
+
+    pendingPreflightRequests.set(reqId, { targetDeviceId: target.id, files: list, resolve, timer, createdAt: Date.now() });
+    if (!devicePreflightQueues.has(target.id)) devicePreflightQueues.set(target.id, []);
+    devicePreflightQueues.get(target.id).push({ reqId, files: list.map(f => ({ name: f.name, size: Number(f.size) || 0 })) });
+
+    // Wake up receiver immediately over SSE if connected
+    sseBroadcastEvent({ type: 'preflight', targetDeviceId: target.id, reqId });
+  });
+}
+
+async function computePreflight(files, targetDeviceId) {
+  const list = Array.isArray(files) ? files : [];
+  const target = resolvePreflightTarget(targetDeviceId);
+
+  if (target.isRemote && target.target) {
+    return await requestRemotePreflight(target.target, list);
+  }
+
+  const dupIdxSet = new Set();
+  const diffMap = new Map();
+  // Check exact destination folder (saveDir is the root; if sender passed relative path
+  // inside saveDir/destPath, path.join(saveDir, rel) hits the exact file inside that folder).
+  const checkRoot = saveDir;
+  let actualDest = saveDir;
+
+  for (let i = 0; i < list.length; i += 200) {
+    const batch = list.slice(i, i + 200);
+    await Promise.all(batch.map(async (f, offset) => {
+      const idx = i + offset;
+      const size = Number(f.size) || 0;
+      const rel = safeRelativeSavePath(f.name);
+      if (!rel) return;
+      const fullPath = path.join(checkRoot, rel);
+      // Safety: only check inside saveDir
+      if (!fullPath.startsWith(path.resolve(checkRoot))) return;
+      try {
+        const st = await fs.promises.stat(fullPath);
+        if (st.isFile() && st.size === size) {
+          dupIdxSet.add(idx);
+        } else {
+          diffMap.set(idx, st.isFile() ? st.size : -1);
+        }
+      } catch(e) {}
+    }));
+  }
+
+  return buildPreflightSummary({
+    destination: actualDest,
+    checkable: target.checkable,
+    note: target.note,
+    list,
+    dupIdxSet,
+    diffMap
+  });
 }
 
 const senderHtml = `<!DOCTYPE html>
@@ -502,7 +613,8 @@ const senderHtml = `<!DOCTYPE html>
     .pf-line span:last-child { white-space: nowrap; font-weight: 600; }
     .pf-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #ddd; cursor: pointer; margin: 6px 0; }
     .pf-toggle input { width: 15px; height: 15px; accent-color: #fff; cursor: pointer; }
-    .pf-note { font-size: 11px; color: #999; margin: 6px 0; line-height: 1.4; }
+    .pf-note { font-size: 11px; color: #f59e0b; margin: 6px 0; line-height: 1.4; }
+    .pf-eta { font-size: 12px; color: #fbbf24; margin: 4px 0 6px; font-weight: 600; }
     .pf-actions { display: flex; gap: 8px; margin-top: 8px; }
     .pf-actions .btn, .pf-actions .ghost { flex: 1; }
     .logs-section { margin-top: 12px; border-top: 1px solid #222; padding-top: 8px; }
@@ -577,6 +689,7 @@ const senderHtml = `<!DOCTYPE html>
     <span class="row-label">Save to</span>
     <span class="row-val" id="destLabel">File Transfer (root)</span>
     <button class="link-btn" id="destBrowseBtn">Change</button>
+    <button class="link-btn" id="destResetBtn" style="color:#aaa">Reset</button>
   </div>
   <div class="fb-panel" id="destBrowser">
     <div class="fb-breadcrumb" id="dbBreadcrumb"></div>
@@ -608,6 +721,7 @@ const senderHtml = `<!DOCTYPE html>
     <div class="pf-dest" id="pfDest"></div>
     <div id="pfSummary" style="font-size:12px;color:#888"></div>
     <div class="pf-box" id="pfBreakdown"></div>
+    <div class="pf-eta" id="pfEta"></div>
     <label class="pf-toggle"><input type="checkbox" id="pfSkipDup" checked><span>Skip duplicates (same name + exact size / MB)</span></label>
     <div class="pf-note" id="pfNote"></div>
     <div class="pf-actions">
@@ -746,7 +860,8 @@ const devicesHtml = `<!DOCTYPE html>
     .pf-line.dup span:last-child { color: #fff; }
     .pf-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #ddd; cursor: pointer; margin: 6px 0; }
     .pf-toggle input { width: 15px; height: 15px; accent-color: #fff; cursor: pointer; }
-    .pf-note { font-size: 11px; color: #999; margin: 6px 0; line-height: 1.4; }
+    .pf-note { font-size: 11px; color: #f59e0b; margin: 6px 0; line-height: 1.4; }
+    .pf-eta { font-size: 12px; color: #fbbf24; margin: 4px 0 6px; font-weight: 600; }
     #dropZone { border: none; padding: 0; margin: 0; }
     #saveRow { display: flex; gap: 8px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid #222; font-size: 13px; }
     #saveLabel { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
@@ -804,6 +919,7 @@ const devicesHtml = `<!DOCTYPE html>
         <div class="pf-dest" id="pfDest"></div>
         <div class="dim" id="pfSummary"></div>
         <div class="pf-box" id="pfBreakdown"></div>
+        <div class="pf-eta" id="pfEta"></div>
         <label class="pf-toggle"><input type="checkbox" id="pfSkipDup" checked><span>Skip duplicates (same name + exact size / MB)</span></label>
         <div class="pf-note" id="pfNote"></div>
         <div class="row"><button type="button" class="btn" id="sendBtn">Start sending</button></div>
@@ -823,6 +939,7 @@ const devicesHtml = `<!DOCTYPE html>
     <span id="saveLabel" style="cursor:pointer;text-decoration:underline;text-underline-offset:2px" title="Show in folder">…</span>
     <button type="button" class="link" id="saveChangeBtn">Change</button>
     <button type="button" class="link" id="saveFolderBtn" style="display:none">Folder</button>
+    <button type="button" class="link" id="saveResetBtn" style="color:#aaa">Reset</button>
   </div>
   <div id="saveBrowser" style="display:none">
     <div id="sbCrumb"></div>
@@ -1093,7 +1210,28 @@ const requestHandler = (req, res) => {
     }
     if (pathname === '/dest-root') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ root: saveDir })); return;
+      res.end(JSON.stringify({ root: saveDir, destPath: savedDestPath, effectiveDest: getEffectiveDest(), defaultRoot: DEFAULT_SAVE_DIR })); return;
+    }
+    if (pathname === '/prefs') {
+      const deviceId = url.searchParams.get('deviceId') || '';
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({
+        saveDir,
+        destPath: savedDestPath,
+        effectiveDest: getEffectiveDest(),
+        defaultSaveDir: DEFAULT_SAVE_DIR,
+        lastSpeedBps: lastMeasuredSpeedBps,
+        device: deviceId ? (devicePrefs[deviceId] || null) : null
+      }));
+      return;
+    }
+    if (pathname === '/preflight-poll') {
+      const deviceId = url.searchParams.get('deviceId') || '';
+      const q = deviceId ? (devicePreflightQueues.get(deviceId) || []) : [];
+      const items = q.splice(0, q.length);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(items));
+      return;
     }
     if (pathname === '/devices') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -1391,37 +1529,131 @@ const requestHandler = (req, res) => {
     req.on('data', c => body += c);
     req.on('end', () => {
       try {
-        const { root } = JSON.parse(body);
-        if (!root || typeof root !== 'string') {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Invalid path' }));
-          return;
+        const parsed = JSON.parse(body || '{}');
+        const { root, destPath } = parsed;
+        if (root !== undefined) {
+          if (!root || typeof root !== 'string') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid path' }));
+            return;
+          }
+          const resolved = path.resolve(root);
+          if (!fs.existsSync(resolved)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Path does not exist' }));
+            return;
+          }
+          const stat = fs.statSync(resolved);
+          if (!stat.isDirectory()) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Not a directory' }));
+            return;
+          }
+          if (saveDir !== resolved) {
+            saveDir = resolved;
+            if (!fs.existsSync(saveDir)) fs.mkdirSync(saveDir, { recursive: true });
+            addLog('DEST CHANGED: ' + saveDir, 'info');
+            console.log('[DEST] Changed to: ' + saveDir);
+          }
         }
-        const resolved = path.resolve(root);
-        if (!fs.existsSync(resolved)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Path does not exist' }));
-          return;
+        if (typeof destPath === 'string') {
+          savedDestPath = destPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
         }
-        const stat = fs.statSync(resolved);
-        if (!stat.isDirectory()) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Not a directory' }));
-          return;
-        }
-        if (saveDir === resolved) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ root: saveDir }));
-          return;
-        }
-        saveDir = resolved;
-        if (!fs.existsSync(saveDir)) fs.mkdirSync(saveDir, { recursive: true });
-        addLog('DEST CHANGED: ' + saveDir, 'info');
-        console.log('[DEST] Changed to: ' + saveDir);
+        savePrefs();
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ root: saveDir }));
+        res.end(JSON.stringify({ root: saveDir, destPath: savedDestPath, effectiveDest: getEffectiveDest() }));
       } catch(e) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/prefs') {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (typeof parsed.destPath === 'string') {
+          savedDestPath = parsed.destPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        }
+        if (typeof parsed.lastSpeedBps === 'number' && parsed.lastSpeedBps > 0 && isFinite(parsed.lastSpeedBps)) {
+          lastMeasuredSpeedBps = lastMeasuredSpeedBps > 0
+            ? Math.round(lastMeasuredSpeedBps * 0.6 + parsed.lastSpeedBps * 0.4)
+            : Math.round(parsed.lastSpeedBps);
+        }
+        if (parsed.deviceId && parsed.device && typeof parsed.device === 'object') {
+          devicePrefs[parsed.deviceId] = Object.assign({}, devicePrefs[parsed.deviceId] || {}, parsed.device);
+        }
+        savePrefs();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, saveDir, destPath: savedDestPath, effectiveDest: getEffectiveDest(), lastSpeedBps: lastMeasuredSpeedBps }));
+      } catch(e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/prefs/reset') {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (parsed.resetRoot !== false) {
+          saveDir = DEFAULT_SAVE_DIR;
+          if (!fs.existsSync(saveDir)) fs.mkdirSync(saveDir, { recursive: true });
+          savedDestPath = '';
+        }
+        if (parsed.deviceId && devicePrefs[parsed.deviceId]) {
+          delete devicePrefs[parsed.deviceId];
+        }
+        savePrefs();
+        addLog('DEST RESET: ' + saveDir, 'info');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, root: saveDir, destPath: savedDestPath, effectiveDest: getEffectiveDest() }));
+      } catch(e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/preflight-result') {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        const pending = pendingPreflightRequests.get(parsed.reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingPreflightRequests.delete(parsed.reqId);
+          const dupIdxSet = new Set(Array.isArray(parsed.duplicateIndices) ? parsed.duplicateIndices : []);
+          const diffMap = new Map();
+          if (Array.isArray(parsed.differentSizeIndices)) {
+            for (const item of parsed.differentSizeIndices) {
+              if (item && typeof item.idx === 'number') diffMap.set(item.idx, item.existingSize);
+            }
+          }
+          pending.resolve(buildPreflightSummary({
+            destination: parsed.destination || 'Receiver folder',
+            checkable: !!parsed.checkable,
+            note: parsed.note || '',
+            list: pending.files,
+            dupIdxSet,
+            diffMap
+          }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } catch(e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: e.message }));
       }
     });
@@ -1702,7 +1934,14 @@ async function handleUpload(req, res, url) {
     if (!fs.existsSync(transferDir)) fs.mkdirSync(transferDir, { recursive: true });
     savePath = path.join(transferDir, path.basename(filename));
   } else {
-    savePath = path.join(saveDir, filename.replace(/\//g, '\\'));
+    const rel = safeRelativeSavePath(filename);
+    if (!rel) {
+      res.writeHead(400); res.end('Invalid name'); return;
+    }
+    savePath = path.join(saveDir, rel);
+    if (!savePath.startsWith(path.resolve(saveDir))) {
+      res.writeHead(400); res.end('Invalid path'); return;
+    }
     const dir = path.dirname(savePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   }
