@@ -1,4 +1,4 @@
-<!-- FTF_VERSION: 1798031102593 -->
+<!-- FTF_VERSION: 1798705359396 -->
 <!-- FileTransferFast Device UI Live Source -->
 <!DOCTYPE html>
 <html>
@@ -37,7 +37,8 @@
     .pf-line.dup span:last-child { color: #fff; }
     .pf-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #ddd; cursor: pointer; margin: 6px 0; }
     .pf-toggle input { width: 15px; height: 15px; accent-color: #fff; cursor: pointer; }
-    .pf-note { font-size: 11px; color: #999; margin: 6px 0; line-height: 1.4; }
+    .pf-note { font-size: 11px; color: #f59e0b; margin: 6px 0; line-height: 1.4; }
+    .pf-eta { font-size: 12px; color: #fbbf24; margin: 4px 0 6px; font-weight: 600; }
     #dropZone { border: none; padding: 0; margin: 0; }
     #saveRow { display: flex; gap: 8px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid #222; font-size: 13px; }
     #saveLabel { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
@@ -62,7 +63,7 @@
     .h .files { font-size: 12px; color: #888; margin-top: 2px; }
     .bar { background: #222; height: 4px; border-radius: 2px; margin-top: 6px; overflow: hidden; }
     .bar i { display: block; height: 100%; width: 0%; background: #fff; }
-    .h .prog { display: flex; justify-content: space-between; font-size: 12px; color: #888; margin-top: 3px; }
+    .h .prog { display: flex; justify-content: space-between; font-size: 12px; color: #bbb; margin-top: 4px; gap: 8px; }
     .h .path { display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: #888; margin-top: 4px; }
     .h .path span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .h .acts { display: flex; gap: 8px; margin-top: 6px; }
@@ -95,6 +96,7 @@
         <div class="pf-dest" id="pfDest"></div>
         <div class="dim" id="pfSummary"></div>
         <div class="pf-box" id="pfBreakdown"></div>
+        <div class="pf-eta" id="pfEta"></div>
         <label class="pf-toggle"><input type="checkbox" id="pfSkipDup" checked><span>Skip duplicates (same name + exact size / MB)</span></label>
         <div class="pf-note" id="pfNote"></div>
         <div class="row"><button type="button" class="btn" id="sendBtn">Start sending</button></div>
@@ -114,6 +116,7 @@
     <span id="saveLabel" style="cursor:pointer;text-decoration:underline;text-underline-offset:2px" title="Show in folder">…</span>
     <button type="button" class="link" id="saveChangeBtn">Change</button>
     <button type="button" class="link" id="saveFolderBtn" style="display:none">Folder</button>
+    <button type="button" class="link" id="saveResetBtn" style="color:#aaa">Reset</button>
   </div>
   <div id="saveBrowser" style="display:none">
     <div id="sbCrumb"></div>
@@ -146,6 +149,7 @@ var preflightStep = document.getElementById('preflightStep');
 var pfDest = document.getElementById('pfDest');
 var pfSummary = document.getElementById('pfSummary');
 var pfBreakdown = document.getElementById('pfBreakdown');
+var pfEta = document.getElementById('pfEta');
 var pfSkipDup = document.getElementById('pfSkipDup');
 var pfNote = document.getElementById('pfNote');
 var pfChangeBtn = document.getElementById('pfChangeBtn');
@@ -158,6 +162,7 @@ var sendBtn = document.getElementById('sendBtn');
 var saveLabel = document.getElementById('saveLabel');
 var saveChangeBtn = document.getElementById('saveChangeBtn');
 var saveFolderBtn = document.getElementById('saveFolderBtn');
+var saveResetBtn = document.getElementById('saveResetBtn');
 var saveBrowser = document.getElementById('saveBrowser');
 var sbCrumb = document.getElementById('sbCrumb');
 var sbList = document.getElementById('sbList');
@@ -213,6 +218,8 @@ var transferActive = false; // one outgoing at a time
 var transferAbort = null;
 var saveRoot = '';
 var destPath = (function(){ try{ return localStorage.getItem('ftDestPath') || localStorage.getItem('destPath') || ''; }catch(e){ return ''; } })();
+var lastSpeedBps = (function(){ try{ var v = Number(localStorage.getItem('ftLastSpeedBps') || 0); return (isFinite(v) && v > 0) ? v : 0; }catch(e){ return 0; } })();
+var DEFAULT_EST_BPS = 15 * 1024 * 1024; // 15 MB/s conservative LAN fallback
 var sbCurrentAbs = '';
 var history = (function(){ try{ const v=localStorage.getItem('ftHistory'); if(v) return JSON.parse(v); }catch(e){} return []; })(); // unified: {key,dir,peer,count,size,status,live,speed,peak,path,names,transferId,time,_lastB,_lastT,_t0}
 var knownRecv = {};
@@ -241,6 +248,18 @@ function fmtSpeed(bps) {
   if (bps >= 1048576) return (bps / 1048576).toFixed(1) + ' MB/s';
   if (bps >= 1024) return Math.round(bps / 1024) + ' KB/s';
   return Math.round(bps) + ' B/s';
+}
+function fmtEta(bytes, bps) {
+  if (!bytes || bytes <= 0) return '0s';
+  var rate = (bps && bps > 0) ? bps : DEFAULT_EST_BPS;
+  var sec = Math.max(1, Math.round(bytes / rate));
+  if (sec < 60) return '~' + sec + 's';
+  var min = Math.floor(sec / 60);
+  var rem = sec % 60;
+  if (min < 60) return '~' + min + 'm' + (rem ? ' ' + rem + 's' : '');
+  var hr = Math.floor(min / 60);
+  var rmin = min % 60;
+  return '~' + hr + 'h' + (rmin ? ' ' + rmin + 'm' : '');
 }
 function normalizePath(p) { return String(p).split('\\').join('/'); }
 function escHtml(s) {
@@ -503,6 +522,7 @@ async function showPreflight() {
   preflightStep.style.display = '';
   pfSummary.textContent = 'Checking duplicates at receiver…';
   pfBreakdown.innerHTML = '';
+  if (pfEta) pfEta.textContent = '';
   pfNote.textContent = '';
   pfDest.textContent = 'Saves to: ' + saveDisplay();
   sendBtn.disabled = true;
@@ -538,31 +558,41 @@ function renderPreflight(list) {
   var sendCount = willSkip ? (pf.toSendCount || 0) : total;
   var sendSize = willSkip ? (pf.toSendSize || 0) : totalSize;
 
-  pfDest.textContent = 'Saves to: ' + (pf.destination || saveDisplay());
-  pfSummary.textContent = total + ' selected (' + fmtGB(totalSize) + ')';
+  pfDest.textContent = pf.destination ? ('To: ' + pf.destination) : '';
+  pfSummary.textContent = '';
   pfBreakdown.innerHTML =
-    '<div class="pf-line"><span>Selected</span><span>' + total + ' files · ' + fmtGB(totalSize) + '</span></div>' +
-    '<div class="pf-line dup"><span>Duplicates (same name + exact size)</span><span>' + dupCount + ' files · ' + fmtGB(dupSize) + '</span></div>' +
-    '<div class="pf-line"><span>Duplicates action</span><span>' + (willSkip ? 'SKIP' : 'SEND ALL (overwrite)') + '</span></div>' +
-    (pf.differentSizeCount ? '<div class="pf-line"><span>Same name, different size</span><span>' + pf.differentSizeCount + ' files · will send</span></div>' : '') +
-    '<div class="pf-line"><span>Will actually send</span><span>' + sendCount + ' files · ' + fmtGB(sendSize) + '</span></div>';
+    '<div class="pf-line"><span>Selected</span><span>' + total + ' · ' + fmtGB(totalSize) + '</span></div>' +
+    (dupCount ? '<div class="pf-line dup"><span>Duplicates (' + (willSkip ? 'skipped' : 'overwrite') + ')</span><span>' + dupCount + ' · ' + fmtGB(dupSize) + '</span></div>' : '') +
+    (pf.differentSizeCount ? '<div class="pf-line"><span>Changed size</span><span>' + pf.differentSizeCount + '</span></div>' : '') +
+    '<div class="pf-line"><span>Will send</span><span>' + sendCount + ' · ' + fmtGB(sendSize) + '</span></div>';
+
+  var estBps = (pf.estimatedSpeedBps && pf.estimatedSpeedBps > 0) ? pf.estimatedSpeedBps : (lastSpeedBps || DEFAULT_EST_BPS);
+  if (pfEta) {
+    if (sendCount === 0) {
+      pfEta.textContent = 'All files already exist at destination.';
+    } else {
+      var etaText = 'Est. time: ' + fmtEta(sendSize, estBps) + ' (~' + fmtSpeed(estBps) + ')';
+      if (willSkip && dupSize > 0) {
+        etaText += ' · saves ' + fmtEta(dupSize, estBps);
+      }
+      pfEta.textContent = etaText;
+    }
+  }
 
   var notes = [];
   if (!pf.checkable) {
-    notes.push(pf.note || 'Receiver device storage cannot be inspected; no duplicates will be skipped.');
-  } else if (willSkip && dupCount) {
-    notes.push('Duplicate = same path AND exact byte size (MB/bytes). Those ' + dupCount + ' file(s) will be skipped, not uploaded.');
-  } else if (!skipDuplicates) {
-    notes.push('Skip duplicates is OFF — all files will be sent, overwriting matching files.');
+    notes.push(pf.note || 'Receiver storage cannot be checked; no files will be skipped.');
+  } else if (willSkip && sendCount === 0) {
+    notes.push('Uncheck "Skip duplicates" to overwrite all.');
+  } else if (!skipDuplicates && dupCount) {
+    notes.push('Matching files will be overwritten.');
   }
-  if (willSkip && sendCount === 0) notes.push('Everything already exists at the destination. Uncheck "Skip duplicates" to overwrite all.');
-  if (pf.differentSizeCount) notes.push('Same name with a different size is NOT a duplicate and will be sent.');
   pfNote.textContent = notes.join(' ');
 
   sendBtn.disabled = (willSkip && sendCount === 0);
   sendBtn.textContent = (willSkip && sendCount === 0)
     ? 'Nothing new to send'
-    : 'Start sending (' + sendCount + ' files · ' + fmtGB(sendSize) + ')';
+    : 'Send ' + sendCount + (sendCount === 1 ? ' file' : ' files');
 }
 
 if (pfSkipDup) pfSkipDup.addEventListener('change', function() {
@@ -624,8 +654,14 @@ function renderHistory() {
         : '<span class="pp">' + destHtml + '</span>') +
       '</div>';
     if (active) {
-      var pct = e.size > 0 ? Math.round((Math.min(e.live, e.size) / e.size) * 100) : 0;
+      var doneBytes = Math.min(e.live || 0, e.size || 0);
+      var leftBytes = Math.max(0, (e.size || 0) - doneBytes);
+      var pct = e.size > 0 ? Math.round((doneBytes / e.size) * 100) : 0;
+      var doneFiles = (typeof e.doneCount === 'number') ? e.doneCount : 0;
+      var fileProg = e.count > 1 ? (doneFiles + '/' + e.count + ' files') : (pct + '%');
       html += '<div class="bar"><i style="width:' + pct + '%"></i></div>';
+      html += '<div class="prog"><span>' + pct + '% · ' + fmtGB(doneBytes) + ' / ' + fmtGB(e.size || 0) + '</span>' +
+        '<span>' + (e.count > 1 ? (fileProg + ' · ') : '') + fmtGB(leftBytes) + ' left</span></div>';
     }
     if (e.dir === 'up' && e.status === 'sending') {
       html += '<div class="acts"><button class="ghost" data-stop="' + e.key + '">Stop</button></div>';
@@ -826,8 +862,13 @@ async function startSend() {
           await uploadFileXHR(url, item._file, function(ld) { item._loaded = ld; });
           clientLog('single ok '+item.name+' '+fmtGB(item._file.size));
           item._loaded = 0; completed++; sentBytes += item.size;
+          entry.doneCount = completed;
           entry.live = Math.min(sentBytes, bytesTotal);
-          tick();
+          var nowT = Date.now();
+          if (completed === list.length || (nowT - (entry._lastRenderT || 0) > 250)) {
+            entry._lastRenderT = nowT;
+            tick();
+          }
           return;
         } catch(err) {
           clientLog('single fail '+item.name+' '+ (err.message||err) + ' status='+(err.status||'') + ' attempt='+attempt);
@@ -840,6 +881,7 @@ async function startSend() {
             continue;
           }
           completed++; sentBytes += item.size;
+          entry.doneCount = completed;
           entry._failed = (entry._failed || 0) + 1;
           tick();
           return;
@@ -908,6 +950,11 @@ function settleSend(ent, startTime, bytesTotal, uiTimer) {
     ent.live = bytesTotal;
     ent.avg = bytesTotal / (((Date.now() - startTime) / 1000) || 1);
     ent.speed = ent.avg;
+    if (bytesTotal >= 1024 * 100 && ent.avg > 0 && isFinite(ent.avg)) {
+      lastSpeedBps = lastSpeedBps > 0 ? Math.round(lastSpeedBps * 0.6 + ent.avg * 0.4) : Math.round(ent.avg);
+      try { localStorage.setItem('ftLastSpeedBps', String(lastSpeedBps)); } catch(e) {}
+      fetch('/prefs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lastSpeedBps: lastSpeedBps }) }).catch(function() {});
+    }
   }
   transferActive = false;
   renderDevices();
@@ -954,10 +1001,12 @@ async function pollIncoming() {
       if (t.status === 'completed') {
         e.status = 'done';
         e.live = e.size;
+        e.doneCount = e.count;
         e.path = saveDisplay();
       } else if (t.status === 'ready') {
         e.status = 'ready';
         e.live = e.size;
+        e.doneCount = e.count;
         e.path = saveDisplay();
         if (!isHostDevice) queuePhoneDownloads(e, e.files || []);
       } else if (t.status === 'accepted') {
@@ -972,6 +1021,7 @@ async function pollIncoming() {
             if (inst < 0) inst = 0;
             var avg = (now - e._t0) / 1000 > 0 ? b / ((now - e._t0) / 1000) : 0;
             e.live = Math.min(b, e.size);
+            if (typeof d.uploadedCount === 'number') e.doneCount = d.uploadedCount;
             e.speed = (e.live < e.size && inst > 0) ? inst : avg;
             if (e.speed > e.peak) e.peak = e.speed;
             e._lastB = b; e._lastT = now;
@@ -1004,34 +1054,33 @@ async function pollIncoming() {
 
 // --- Save location ---
 async function loadSaveRoot() {
-  // Fetch current server root first, then only POST if stored differs (avoids spamming DEST CHANGED)
-  var serverRoot = null;
+  // Always read server's active root + destPath so even after an IP change,
+  // every device uses the exact saved destination without overwriting it.
   try {
     var r0 = await fetch('/dest-root');
     var d0 = await r0.json();
-    if (d0.root) serverRoot = d0.root;
+    if (d0.root) saveRoot = d0.root;
+    if (typeof d0.destPath === 'string') destPath = d0.destPath;
   } catch(e) {}
-  var storedRoot = null;
-  try { storedRoot = localStorage.getItem('destRoot'); } catch(e) {}
-  if (storedRoot && serverRoot && storedRoot !== serverRoot) {
-    try {
-      await fetch('/set-dest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: storedRoot }) });
-      serverRoot = storedRoot;
-    } catch(e) {}
-  }
-  if (serverRoot) {
-    saveRoot = serverRoot;
-    try { localStorage.setItem('destRoot', saveRoot); } catch(e) {}
-    refreshSave();
-    var storedPath = null;
-    try { storedPath = localStorage.getItem('ftDestPath') || localStorage.getItem('destPath'); } catch(e) {}
-    if (storedPath !== null && storedPath !== destPath) {
-      destPath = storedPath;
-      try { localStorage.setItem('ftDestPath', destPath); } catch(e) {}
-      refreshSave();
+  // Sync host's own localStorage root ONLY if this device IS the host and server is still at default
+  if (isHostDevice) {
+    var storedRoot = null;
+    try { storedRoot = localStorage.getItem('destRoot'); } catch(e) {}
+    if (storedRoot && saveRoot && storedRoot !== saveRoot) {
+      try {
+        var sr = await fetch('/set-dest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ root: storedRoot }) });
+        var sd = await sr.json();
+        if (sd.root) saveRoot = sd.root;
+      } catch(e) {}
     }
-    renderHistory();
   }
+  try {
+    if (saveRoot) localStorage.setItem('destRoot', saveRoot);
+    localStorage.setItem('ftDestPath', destPath || '');
+    localStorage.setItem('destPath', destPath || '');
+  } catch(e) {}
+  refreshSave();
+  renderHistory();
 }
 function persistDest() {
   try {
@@ -1039,6 +1088,13 @@ function persistDest() {
     localStorage.setItem('destPath', destPath);
     if (saveRoot) localStorage.setItem('destRoot', saveRoot);
   } catch(e) {}
+  if (isHostDevice) {
+    fetch('/prefs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ destPath: destPath, deviceId: myDeviceId })
+    }).catch(function() {});
+  }
 }
 function refreshSave() {
   if (saveLabel) saveLabel.textContent = saveDisplay();
@@ -1051,6 +1107,32 @@ function refreshSave() {
 if (saveChangeBtn) saveChangeBtn.addEventListener('click', function() {
   saveBrowser.style.display = saveBrowser.style.display === 'none' ? '' : 'none';
   if (saveBrowser.style.display !== 'none') sbDrives();
+});
+if (saveResetBtn) saveResetBtn.addEventListener('click', async function() {
+  try {
+    localStorage.removeItem('ftDestPath');
+    localStorage.removeItem('destPath');
+    localStorage.removeItem('destRoot');
+    localStorage.removeItem('phoneDirName');
+  } catch(e) {}
+  if (isHostDevice) {
+    destPath = '';
+    try {
+      var r = await fetch('/prefs/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId: myDeviceId, resetRoot: true }) });
+      var d = await r.json();
+      if (d.root) saveRoot = d.root;
+    } catch(e) {}
+  } else {
+    phoneDirHandle = null;
+    phoneDirName = '';
+    try {
+      var db = await idbOpen();
+      var tx = db.transaction('s', 'readwrite');
+      tx.objectStore('s').delete('dir');
+    } catch(e) {}
+  }
+  updateSaveRow();
+  renderHistory();
 });
 if (saveLabel) saveLabel.addEventListener('click', function() {
   if (!isHostDevice) return; // phones have no PC folder to reveal
@@ -1279,13 +1361,123 @@ if (sbUseBtn) sbUseBtn.addEventListener('click', async function() {
   }
 });
 
+// --- Receiver-side duplicate check (remote devices with a picked folder) ---
+async function checkFileInDirHandle(rootHandle, relPath, expectedSize) {
+  var parts = String(relPath || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  if (!parts.length) return { exists: false };
+  var dir = rootHandle;
+  for (var i = 0; i < parts.length - 1; i++) {
+    try {
+      dir = await dir.getDirectoryHandle(parts[i], { create: false });
+    } catch(e) {
+      return { exists: false };
+    }
+  }
+  try {
+    var fh = await dir.getFileHandle(parts[parts.length - 1], { create: false });
+    var file = await fh.getFile();
+    return { exists: true, size: file.size, match: file.size === Number(expectedSize) };
+  } catch(e) {
+    return { exists: false };
+  }
+}
+
+async function handlePreflightRequest(req) {
+  var reqId = req.reqId;
+  var files = Array.isArray(req.files) ? req.files : [];
+  if (!phoneDirHandle) {
+    var note = phoneDirName
+      ? 'On ' + myDeviceName + ', tap Folder to re-allow "' + phoneDirName + '" so duplicates can be skipped.'
+      : 'On ' + myDeviceName + ', pick a save folder (Folder button) so duplicates can be skipped automatically.';
+    fetch('/preflight-result', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reqId: reqId, checkable: false, destination: phoneDirName ? ('Folder: ' + phoneDirName) : ('Downloads on ' + myDeviceName), note: note })
+    }).catch(function() {});
+    return;
+  }
+  var hasPerm = false;
+  try {
+    var perm = await phoneDirHandle.queryPermission({ mode: 'read' });
+    hasPerm = (perm === 'granted');
+  } catch(e) {}
+  if (!hasPerm) {
+    fetch('/preflight-result', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        reqId: reqId,
+        checkable: false,
+        destination: 'Folder: ' + phoneDirHandle.name,
+        note: 'On ' + myDeviceName + ', tap Folder once to allow access to "' + phoneDirHandle.name + '" so duplicates can be checked.'
+      })
+    }).catch(function() {});
+    return;
+  }
+
+  var dupIndices = [];
+  var diffIndices = [];
+  for (var i = 0; i < files.length; i += 25) {
+    var batch = files.slice(i, i + 25);
+    await Promise.all(batch.map(async function(f, offset) {
+      var idx = i + offset;
+      var res = await checkFileInDirHandle(phoneDirHandle, f.name, f.size);
+      if (res.exists && res.match) dupIndices.push(idx);
+      else if (res.exists && !res.match) diffIndices.push({ idx: idx, existingSize: res.size });
+    }));
+  }
+  fetch('/preflight-result', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      reqId: reqId,
+      checkable: true,
+      destination: 'Folder: ' + phoneDirHandle.name + ' (on ' + myDeviceName + ')',
+      duplicateIndices: dupIndices,
+      differentSizeIndices: diffIndices
+    })
+  }).catch(function() {});
+}
+
+async function pollPreflightRequests() {
+  if (isHostDevice || !myDeviceId) return;
+  try {
+    var r = await fetch('/preflight-poll?deviceId=' + encodeURIComponent(myDeviceId));
+    if (!r.ok) return;
+    var items = await r.json();
+    for (var i = 0; i < items.length; i++) {
+      await handlePreflightRequest(items[i]);
+    }
+  } catch(e) {}
+}
+
+function connectEvents() {
+  if (typeof EventSource === 'undefined') return;
+  try {
+    var es = new EventSource('/events');
+    es.onmessage = function(ev) {
+      try {
+        var msg = JSON.parse(ev.data || '{}');
+        if (msg.type === 'preflight' && msg.targetDeviceId === myDeviceId) {
+          pollPreflightRequests();
+        }
+      } catch(e) {}
+    };
+    es.addEventListener('transfers', function() {
+      pollIncoming();
+    });
+  } catch(e) {}
+}
+
 // --- Init ---
 loadSaveRoot();
 loadPhoneDir();
 registerDevice();
+connectEvents();
 setInterval(sendHeartbeat, 8000);
 setInterval(function() { if (!transferActive) fetchDevices(); }, 4000);
-setInterval(pollIncoming, 2500);
+setInterval(pollIncoming, 2000);
+setInterval(function() {
+  if (history.some(function(e) { return e.status === 'receiving'; })) pollIncoming();
+}, 700);
+setInterval(pollPreflightRequests, 2500);
 setInterval(function() {
   var anyLive = history.some(function(e) { return e.status === 'sending' || e.status === 'receiving'; });
   if (anyLive) renderHistory();

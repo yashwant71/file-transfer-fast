@@ -588,35 +588,38 @@ const senderHtml = `<!DOCTYPE html>
     .nav a { color: #fff; font-size: 13px; text-decoration: underline; }
     h2 { font-size: 16px; font-weight: 600; margin-bottom: 2px; }
     .sub { color: #888; font-size: 12px; margin-bottom: 10px; word-break: break-all; }
-    .drop-zone { border: 1px dashed #444; border-radius: 4px; padding: 12px; text-align: center; }
+    .drop-zone { border: 1px dashed #444; border-radius: 6px; padding: 14px; text-align: center; }
     .drop-zone.dragover { border-color: #fff; }
     .drop-zone input { display: none; }
-    .drop-zone p { color: #888; font-size: 12px; }
-    .pick-row { display: flex; gap: 8px; margin-top: 8px; }
-    .pick-row .btn { flex: 1; background: #000; color: #fff; border: 1px solid #444; font-size: 13px; padding: 8px; border-radius: 4px; cursor: pointer; font-weight: 600; }
+    .drop-zone p { color: #888; font-size: 13px; }
+    .pick-row { display: flex; gap: 8px; margin-top: 10px; }
+    .btn { background: #fff; color: #000; border: 1px solid #fff; padding: 12px 16px; border-radius: 6px; font-size: 14px; cursor: pointer; font-weight: 600; line-height: 1.2; }
+    .btn:disabled { opacity: .35; cursor: not-allowed; }
+    .ghost { background: #000; color: #fff; border: 1px solid #444; padding: 12px 16px; border-radius: 6px; font-size: 14px; cursor: pointer; font-weight: 600; line-height: 1.2; }
+    .pick-row .btn { flex: 1; background: #000; color: #fff; border: 1px solid #444; font-size: 14px; padding: 11px; }
     .top-bar { display: flex; gap: 8px; margin-top: 10px; }
-    .top-bar .btn { flex: 1; background: #fff; color: #000; border: 1px solid #fff; padding: 9px; border-radius: 4px; font-size: 14px; cursor: pointer; font-weight: 600; }
-    .top-bar .btn:disabled { opacity: .3; cursor: not-allowed; }
-    .progress-wrap { margin-top: 10px; display: none; }
+    .top-bar .btn { flex: 1; }
+    .progress-wrap { margin-top: 12px; display: none; }
     .progress-wrap.active { display: block; }
-    .bar-bg { background: #222; border-radius: 2px; overflow: hidden; height: 4px; width: 100%; }
+    .bar-bg { background: #222; border-radius: 3px; overflow: hidden; height: 6px; width: 100%; }
     .bar-fill { height: 100%; width: 0%; background: #fff; transition: width .2s; }
-    .info-row { display: flex; justify-content: space-between; margin-top: 4px; font-size: 12px; color: #888; }
-    .status { margin-top: 6px; font-size: 13px; min-height: 1.2rem; color: #fff; }
-    .file-info { margin-top: 8px; font-size: 12px; color: #aaa; }
-    .pf-panel { margin-top: 10px; border: 1px solid #444; border-radius: 4px; padding: 10px; display: none; }
+    .info-row { display: flex; justify-content: space-between; margin-top: 6px; font-size: 12px; color: #888; }
+    .status { margin-top: 8px; font-size: 13px; min-height: 1.2rem; color: #fff; }
+    .file-info { margin-top: 8px; font-size: 13px; color: #ccc; }
+    .pf-panel { margin-top: 10px; border: 1px solid #333; border-radius: 6px; padding: 14px; display: none; }
     .pf-panel.active { display: block; }
-    .pf-head { font-size: 13px; font-weight: 700; margin-bottom: 4px; }
-    .pf-dest { font-size: 12px; color: #aaa; word-break: break-all; padding-bottom: 6px; border-bottom: 1px solid #222; margin-bottom: 6px; }
-    .pf-box { border: 1px solid #333; border-radius: 4px; padding: 8px; margin: 8px 0; font-size: 12px; }
-    .pf-line { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; color: #ddd; }
+    .pf-head { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+    .pf-dest { font-size: 12px; color: #aaa; word-break: break-all; padding-bottom: 6px; border-bottom: 1px solid #222; margin-bottom: 6px; display: none; }
+    .pf-box { border: 1px solid #222; border-radius: 6px; padding: 10px 12px; margin: 8px 0; font-size: 13px; }
+    .pf-line { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; color: #ddd; }
     .pf-line span:last-child { white-space: nowrap; font-weight: 600; }
-    .pf-toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #ddd; cursor: pointer; margin: 6px 0; }
-    .pf-toggle input { width: 15px; height: 15px; accent-color: #fff; cursor: pointer; }
-    .pf-note { font-size: 11px; color: #f59e0b; margin: 6px 0; line-height: 1.4; }
-    .pf-eta { font-size: 12px; color: #fbbf24; margin: 4px 0 6px; font-weight: 600; }
-    .pf-actions { display: flex; gap: 8px; margin-top: 8px; }
-    .pf-actions .btn, .pf-actions .ghost { flex: 1; }
+    .pf-toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #ddd; cursor: pointer; margin: 10px 0 6px; }
+    .pf-toggle input { width: 16px; height: 16px; accent-color: #fff; cursor: pointer; }
+    .pf-note { font-size: 12px; color: #f59e0b; margin: 6px 0; line-height: 1.4; }
+    .pf-eta { font-size: 13px; color: #fbbf24; margin: 6px 0; font-weight: 600; }
+    .pf-actions { display: flex; gap: 8px; margin-top: 12px; }
+    .pf-actions .btn { flex: 2; }
+    .pf-actions .ghost { flex: 1; }
     .logs-section { margin-top: 12px; border-top: 1px solid #222; padding-top: 8px; }
     .log-tabs { display: flex; gap: 12px; margin-bottom: 6px; }
     .log-tab { padding: 2px 0; font-size: 12px; cursor: pointer; border: none; color: #666; background: none; border-bottom: 1px solid transparent; }
@@ -670,7 +673,7 @@ const senderHtml = `<!DOCTYPE html>
     <b>Send to PC</b>
     <a href="/devices-ui">Devices &rarr;</a>
   </div>
-  <div class="sub" id="saveToLabel">Saves to File Transfer</div>
+  <div class="sub" id="saveToLabel" style="display:none"></div>
   <div class="skip-panel" id="skipPanel">
     <div class="skip-panel-head" id="skipPanelHead">
       <span>Skip folders</span>
@@ -719,10 +722,10 @@ const senderHtml = `<!DOCTYPE html>
   <div class="pf-panel" id="preflightBox">
     <div class="pf-head">Check before sending</div>
     <div class="pf-dest" id="pfDest"></div>
-    <div id="pfSummary" style="font-size:12px;color:#888"></div>
+    <div id="pfSummary" style="display:none"></div>
     <div class="pf-box" id="pfBreakdown"></div>
     <div class="pf-eta" id="pfEta"></div>
-    <label class="pf-toggle"><input type="checkbox" id="pfSkipDup" checked><span>Skip duplicates (same name + exact size / MB)</span></label>
+    <label class="pf-toggle"><input type="checkbox" id="pfSkipDup" checked><span>Skip duplicates (same name + exact size)</span></label>
     <div class="pf-note" id="pfNote"></div>
     <div class="pf-actions">
       <button class="btn" id="startSendBtn">Start sending</button>
@@ -886,7 +889,7 @@ const devicesHtml = `<!DOCTYPE html>
     .h .files { font-size: 12px; color: #888; margin-top: 2px; }
     .bar { background: #222; height: 4px; border-radius: 2px; margin-top: 6px; overflow: hidden; }
     .bar i { display: block; height: 100%; width: 0%; background: #fff; }
-    .h .prog { display: flex; justify-content: space-between; font-size: 12px; color: #888; margin-top: 3px; }
+    .h .prog { display: flex; justify-content: space-between; font-size: 12px; color: #bbb; margin-top: 4px; gap: 8px; }
     .h .path { display: flex; gap: 8px; align-items: baseline; font-size: 12px; color: #888; margin-top: 4px; }
     .h .path span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .h .acts { display: flex; gap: 8px; margin-top: 6px; }
@@ -1140,10 +1143,13 @@ const requestHandler = (req, res) => {
       res.end(JSON.stringify({ status: 'ready' })); return;
     }
     if (pathname === '/local-info') {
+      const liveAllIps = getAllLocalIPs().filter(i => i.address && i.address !== '127.0.0.1' && i.address !== 'localhost');
+      const liveHostIp = getLocalIP();
+      const bestIp = (liveHostIp && liveHostIp !== 'localhost' && liveHostIp !== '127.0.0.1') ? liveHostIp : (liveAllIps[0] ? liveAllIps[0].address : '');
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({
-        hostIp: HOST_IP,
-        allIps: getAllLocalIPs(),
+        hostIp: bestIp || HOST_IP,
+        allIps: liveAllIps,
         httpPort: HTTP_PORT,
         httpsPort: HTTPS_PORT,
         pin: activePin,
@@ -1285,6 +1291,7 @@ const requestHandler = (req, res) => {
         status: transfer.status,
         files: transfer.files,
         uploadedFiles: transfer.uploadedFiles || [],
+        uploadedCount: new Set((transfer.uploadedFiles || []).map(x => x.name)).size,
         receivedBytes: transfer.receivedBytes || 0,
         totalSize: transfer.totalSize || 0
       }));
@@ -2202,11 +2209,20 @@ validateBrowserJS();
   async function announceToLiveWrapper(isActive = true) {
     const pubIp = await getPublicIp();
     const topics = getNetworkTopics(pubIp);
+    const liveAllIps = getAllLocalIPs().filter(i => i.address && i.address !== '127.0.0.1' && i.address !== 'localhost');
+    const liveHostIp = getLocalIP();
+    const isLoopback = !liveHostIp || liveHostIp === 'localhost' || liveHostIp === '127.0.0.1';
+    const bestIp = isLoopback ? (liveAllIps[0] ? liveAllIps[0].address : '') : liveHostIp;
+
+    // Never announce localhost/127.0.0.1 as an active host — mobile phones cannot connect to it.
+    if (isActive && !bestIp) {
+      return;
+    }
 
     const payload = {
       active: isActive,
-      hostIp: HOST_IP,
-      allIps: getAllLocalIPs(),
+      hostIp: bestIp,
+      allIps: liveAllIps,
       httpPort: HTTP_PORT,
       httpsPort: HTTPS_PORT,
       deviceName: 'Host PC',
@@ -2264,7 +2280,7 @@ validateBrowserJS();
     if (isActive && !announcedOnce) {
       announcedOnce = true;
       console.log(`[CLOUD-LOBBY] Network lobby active on: ${topics.join(', ')} (${publishedRelay || 'relays'})`);
-      console.log(`[CLOUD-LOBBY] Live heartbeat: http://${HOST_IP}:${HTTP_PORT}/devices-ui`);
+      console.log(`[CLOUD-LOBBY] Live heartbeat: http://${bestIp}:${HTTP_PORT}/devices-ui`);
     }
   }
 
@@ -2278,7 +2294,7 @@ validateBrowserJS();
     try {
       const pubIp = cachedPublicIp || await getPublicIp();
       const topics = getNetworkTopics(pubIp);
-      const data = JSON.stringify({ active: false, hostIp: HOST_IP, timestamp: 0 });
+      const data = JSON.stringify({ active: false, hostIp: getLocalIP(), timestamp: 0 });
 
       // Mark offline on Vercel
       if (LIVE_WRAPPER_URL) {

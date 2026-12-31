@@ -98,17 +98,43 @@
     return topics;
   }
 
+  function isLoopbackIp(ip) {
+    if (!ip) return true;
+    const s = String(ip).trim().toLowerCase();
+    return s === 'localhost' || s === '::1' || s === '0.0.0.0' || s.startsWith('127.');
+  }
+
+  function pickBestLanIp(hostIp, allIps) {
+    const list = Array.isArray(allIps) ? allIps.filter(n => n && n.address && !isLoopbackIp(n.address)) : [];
+    if (!isLoopbackIp(hostIp)) return hostIp;
+    const wifi = list.find(n => /wi-?fi|wireless|wlan|hotspot/i.test(n.name || ''));
+    if (wifi) return wifi.address;
+    const real = list.find(n => !/vethernet|virtual|wsl|vmware/i.test(n.name || ''));
+    if (real) return real.address;
+    return list.length ? list[0].address : '';
+  }
+
   function displayHostFound(hostIp, port, name, allIps) {
-    const primaryIp = hostIp || '127.0.0.1';
+    const cleanAllIps = Array.isArray(allIps) ? allIps.filter(n => n && n.address && !isLoopbackIp(n.address)) : [];
+    const primaryIp = pickBestLanIp(hostIp, cleanAllIps);
     const targetPort = port || 8001;
     const hostName = name || 'Host PC';
+
+    // Never redirect a mobile/remote device to localhost or 127.0.0.1
+    if (!primaryIp) {
+      if (!currentHostData) {
+        showFindState('no_host');
+        netStatus.innerHTML = '<span class="dot" style="background:#f59e0b"></span> PC needs Wi-Fi / Hotspot IP';
+      }
+      return false;
+    }
 
     currentHostData = {
       hostIp: primaryIp,
       port: targetPort,
       httpPort: targetPort,
       deviceName: hostName,
-      allIps: allIps || [{ name: 'Wi-Fi', address: primaryIp }]
+      allIps: cleanAllIps.length ? cleanAllIps : [{ name: 'Wi-Fi', address: primaryIp }]
     };
 
     showFindState('found');
@@ -129,16 +155,17 @@
 
     hostFooterNote.textContent = 'Transfers directly over your local Wi-Fi / Hotspot at maximum speed.';
 
-    // Render connected network list if multiple
+    // Render connected network list if multiple (each clickable so phone can pick the right network)
     if (foundHostNetworks) {
       if (Array.isArray(currentHostData.allIps) && currentHostData.allIps.length > 0) {
-        let netHtml = '<div style="font-weight:600;margin-bottom:4px;color:#cbd5e1;">📶 Connected Networks:</div>';
+        let netHtml = '<div style="font-weight:600;margin-bottom:4px;color:#cbd5e1;">📶 Connected Networks (tap to open):</div>';
         currentHostData.allIps.forEach(net => {
           const isPrimary = net.address === primaryIp;
-          netHtml += `<div style="display:flex;justify-content:space-between;align-items:center;padding:3px 0;border-top:1px solid rgba(255,255,255,0.06);">
+          const url = 'http://' + net.address + ':' + targetPort + '/devices-ui';
+          netHtml += `<a href="${url}" style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-top:1px solid rgba(255,255,255,0.06);text-decoration:none;color:inherit;">
             <span>${net.name || 'Wi-Fi'}:</span>
-            <span style="font-family:monospace;color:${isPrimary ? '#38bdf8' : '#94a3b8'}">${net.address}:${targetPort} ${isPrimary ? '★' : ''}</span>
-          </div>`;
+            <span style="font-family:monospace;color:${isPrimary ? '#38bdf8' : '#94a3b8'};text-decoration:underline">${net.address}:${targetPort} ${isPrimary ? '★' : ''}</span>
+          </a>`;
         });
         foundHostNetworks.innerHTML = netHtml;
         foundHostNetworks.style.display = 'block';
@@ -146,6 +173,7 @@
         foundHostNetworks.style.display = 'none';
       }
     }
+    return true;
   }
 
   // Check URL parameters first (e.g. ?host=10.14.0.243&port=8001&name=Host+PC)
@@ -176,9 +204,10 @@
           if (ctype.includes('json')) {
             const data = await res.json();
             if (data && data.found === true && data.hostIp) {
-              displayHostFound(data.hostIp, data.httpPort, data.deviceName, data.allIps);
-              isChecking = false;
-              return;
+              if (displayHostFound(data.hostIp, data.httpPort, data.deviceName, data.allIps)) {
+                isChecking = false;
+                return;
+              }
             }
           }
         }
@@ -195,9 +224,10 @@
           const hostObj = directJson.data;
           const age = Date.now() - (hostObj ? hostObj.timestamp || 0 : 0);
           if (hostObj && hostObj.active === true && hostObj.hostIp && age >= 0 && age < 20000) {
-            displayHostFound(hostObj.hostIp, hostObj.httpPort, hostObj.deviceName, hostObj.allIps);
-            isChecking = false;
-            return;
+            if (displayHostFound(hostObj.hostIp, hostObj.httpPort, hostObj.deviceName, hostObj.allIps)) {
+              isChecking = false;
+              return;
+            }
           }
         }
       } catch(e) {}
@@ -224,7 +254,7 @@
                   const msgData = JSON.parse(item.message);
                   const age = Date.now() - (msgData.timestamp || 0);
                   if (msgData.active === true && msgData.hostIp && age >= 0 && age < 35000) {
-                    return msgData;
+                    if (pickBestLanIp(msgData.hostIp, msgData.allIps)) return msgData;
                   }
                 }
               } catch(e) {}
@@ -237,9 +267,10 @@
           for (const relay of CLOUD_RELAYS) {
             const host = await pollRelayTopic(relay, topic);
             if (host) {
-              displayHostFound(host.hostIp, host.httpPort || host.port || 8001, host.deviceName || 'Host PC', host.allIps);
-              isChecking = false;
-              return;
+              if (displayHostFound(host.hostIp, host.httpPort || host.port || 8001, host.deviceName || 'Host PC', host.allIps)) {
+                isChecking = false;
+                return;
+              }
             }
           }
         }

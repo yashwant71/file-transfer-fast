@@ -16,16 +16,22 @@ module.exports = async (req, res) => {
       const data = json.data;
       const now = Date.now();
       const age = now - (data ? data.timestamp || 0 : 0);
-      if (data && data.active === true && data.hostIp && age >= 0 && age < 7000) {
-        return res.status(200).json({
-          found: true,
-          active: true,
-          hostIp: data.hostIp,
-          httpPort: data.httpPort || 8001,
-          httpsPort: data.httpsPort || 8443,
-          deviceName: data.deviceName || 'Host PC',
-          timestamp: data.timestamp
-        });
+      if (data && data.active === true && age >= 0 && age < 20000) {
+        const isLoopback = (ip) => !ip || ip === 'localhost' || ip === '::1' || String(ip).startsWith('127.');
+        const allIps = Array.isArray(data.allIps) ? data.allIps.filter(n => n && n.address && !isLoopback(n.address)) : [];
+        const hostIp = !isLoopback(data.hostIp) ? data.hostIp : (allIps[0] ? allIps[0].address : '');
+        if (hostIp) {
+          return res.status(200).json({
+            found: true,
+            active: true,
+            hostIp,
+            allIps: allIps.length ? allIps : [{ name: 'Wi-Fi', address: hostIp }],
+            httpPort: data.httpPort || 8001,
+            httpsPort: data.httpsPort || 8443,
+            deviceName: data.deviceName || 'Host PC',
+            timestamp: data.timestamp
+          });
+        }
       }
     }
   } catch (err) {}

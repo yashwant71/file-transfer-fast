@@ -91,12 +91,20 @@ const handleRequest = (req, res) => {
     req.on('end', () => {
       try {
         const data = JSON.parse(body || '{}');
+        const isLoopback = (ip) => !ip || ip === 'localhost' || ip === '::1' || String(ip).startsWith('127.');
+        const allIps = Array.isArray(data.allIps) ? data.allIps.filter(n => n && n.address && !isLoopback(n.address)) : [];
+        const hostIp = !isLoopback(data.hostIp) ? data.hostIp : (allIps[0] ? allIps[0].address : '');
+        if (!hostIp) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'No non-loopback LAN/Wi-Fi IP provided' }));
+          return;
+        }
         const pin = data.pin && hostsByPin.has(data.pin) ? data.pin : generatePin();
         const hostRecord = {
           pin,
           publicIp: clientIp,
-          hostIp: data.hostIp || '127.0.0.1',
-          allIps: Array.isArray(data.allIps) ? data.allIps : [{ address: data.hostIp, name: 'Wi-Fi' }],
+          hostIp,
+          allIps: allIps.length ? allIps : [{ address: hostIp, name: 'Wi-Fi' }],
           httpPort: data.httpPort || 8001,
           httpsPort: data.httpsPort || 8443,
           deviceName: data.deviceName || 'Host PC',

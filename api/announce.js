@@ -19,10 +19,18 @@ module.exports = async (req, res) => {
 
   const clientIp = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '127.0.0.1';
 
+  const isLoopback = (ip) => !ip || ip === 'localhost' || ip === '::1' || String(ip).startsWith('127.');
+  const allIps = Array.isArray(body.allIps) ? body.allIps.filter(n => n && n.address && !isLoopback(n.address)) : [];
+  const hostIp = !isLoopback(body.hostIp) ? body.hostIp : (allIps[0] ? allIps[0].address : '');
+
+  if (body.active !== false && !hostIp) {
+    return res.status(400).json({ error: 'No non-loopback LAN/Wi-Fi IP provided' });
+  }
+
   const payload = {
     active: body.active !== false,
-    hostIp: body.hostIp || '127.0.0.1',
-    allIps: Array.isArray(body.allIps) ? body.allIps : [{ name: 'Wi-Fi', address: body.hostIp || '127.0.0.1' }],
+    hostIp: hostIp || '',
+    allIps,
     httpPort: body.httpPort || 8001,
     httpsPort: body.httpsPort || 8443,
     deviceName: body.deviceName || 'Host PC',

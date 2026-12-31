@@ -198,20 +198,22 @@ stopBtn.addEventListener('click', function() {
 
 resendBtn.addEventListener('click', function() {
   // After a completed batch this button means "send another batch":
-  // clear the old selection so the user picks fresh files.
+  // clear the old selection and restore the picker cleanly.
   resendBtn.style.display = 'none';
   transferDone = false;
   selectedFiles = [];
-  fileInfo.innerHTML = '<span style="color:#888">Pick files or a folder to send another batch.</span>';
+  fileInfo.innerHTML = '';
+  fileInfo.style.display = 'none';
   var sub = document.getElementById('subfolderList');
   if (sub) { sub.style.display = 'none'; sub.innerHTML = ''; }
+  if (dropZone) dropZone.style.display = '';
   progressWrap.classList.remove('active');
   barFill.style.width = '0%';
   pctText.textContent = '0%';
   countText.textContent = '0 / 0';
   statusText.textContent = '';
   sendBtn.style.display = '';
-  sendBtn.textContent = 'Send';
+  sendBtn.textContent = 'Check & Send';
   sendBtn.disabled = true;
 });
 
@@ -313,9 +315,11 @@ function setFiles(files) {
     savePreview += '\\' + topFiles[0];
   }
 
-  fileInfo.innerHTML = 'Selected: <b>' + files.length + '</b> file' + (files.length === 1 ? '' : 's') + ', ~<b>' + fmtGB(totalBytes) + '</b> — ready to send' +
-    '<br>To <span style="color:#fff">' + escHtml(savePreview) + '</span>' +
-    (files.length ? ' <a href="#" id="clearSel" style="color:#fff;font-size:.78rem;margin-left:.4rem">Clear</a>' : '');
+  fileInfo.style.display = files.length ? '' : 'none';
+  fileInfo.innerHTML = files.length
+    ? ('<b>' + files.length + '</b> file' + (files.length === 1 ? '' : 's') + ' · <b>' + fmtGB(totalBytes) + '</b>' +
+      ' <a href="#" id="clearSel" style="color:#aaa;font-size:12px;margin-left:8px;text-decoration:underline">Clear</a>')
+    : '';
   var clearLink = document.getElementById('clearSel');
   if (clearLink) {
     clearLink.addEventListener('click', function(e) {
@@ -323,6 +327,7 @@ function setFiles(files) {
       if (transferActive) return;
       selectedFiles = [];
       fileInfo.textContent = '';
+      fileInfo.style.display = 'none';
       var sub = document.getElementById('subfolderList');
       if (sub) { sub.style.display = 'none'; sub.innerHTML = ''; }
       sendBtn.disabled = true;
@@ -334,11 +339,12 @@ function setFiles(files) {
   stopBtn.style.display = 'none';
   transferActive = false;
   preflight = null;
+  if (dropZone) dropZone.style.display = '';
   if (preflightBox) preflightBox.classList.remove('active');
   // Fresh selection → show Send, hide "send more"
   resendBtn.style.display = 'none';
   sendBtn.style.display = '';
-  sendBtn.textContent = 'Send';
+  sendBtn.textContent = 'Check & Send';
   sendBtn.disabled = files.length ? false : true;
 }
 
@@ -693,11 +699,16 @@ async function startSend() {
   updateCounts();
   renderLogs();
 
+  // Hide picker and file list while checking / sending so UI stays clean
+  if (dropZone) dropZone.style.display = 'none';
+  var subHide = document.getElementById('subfolderList');
+  if (subHide) subHide.style.display = 'none';
+  if (fileInfo) fileInfo.style.display = 'none';
   preflightBox.classList.add('active');
   sendBtn.style.display = 'none';
-  pfDest.textContent = 'Saves to: ' + (destPath ? saveDir + '\\' + destPath.split('/').join('\\') : saveDir + ' (root)');
-  pfSummary.textContent = 'Checking duplicates at receiver…';
-  pfBreakdown.innerHTML = '';
+  if (pfDest) pfDest.textContent = '';
+  pfSummary.textContent = '';
+  pfBreakdown.innerHTML = '<div class="pf-line"><span>Checking receiver folder…</span><span></span></div>';
   if (pfEta) pfEta.textContent = '';
   pfNote.textContent = '';
   startSendBtn.disabled = true;
@@ -730,21 +741,19 @@ function renderPreflight(list) {
   var sendCount = willSkip ? (pf.toSendCount || 0) : total;
   var sendSize = willSkip ? (pf.toSendSize || 0) : totalSize;
 
-  pfDest.textContent = 'Saves to: ' + (pf.destination || saveDir);
-  pfSummary.textContent = total + ' selected (' + fmtGB(totalSize) + ')';
+  if (pfDest) pfDest.textContent = '';
   pfBreakdown.innerHTML =
-    '<div class="pf-line"><span>Selected</span><span>' + total + ' files · ' + fmtGB(totalSize) + '</span></div>' +
-    '<div class="pf-line"><span>Duplicates (same name + exact size)</span><span>' + dupCount + ' files · ' + fmtGB(dupSize) + '</span></div>' +
-    '<div class="pf-line"><span>Duplicates action</span><span>' + (willSkip ? 'SKIP' : 'SEND ALL (overwrite)') + '</span></div>' +
-    (pf.differentSizeCount ? '<div class="pf-line"><span>Same name, different size</span><span>' + pf.differentSizeCount + ' files · will send</span></div>' : '') +
-    '<div class="pf-line"><span>Will actually send</span><span>' + sendCount + ' files · ' + fmtGB(sendSize) + '</span></div>';
+    '<div class="pf-line"><span>Selected</span><span>' + total + ' · ' + fmtGB(totalSize) + '</span></div>' +
+    (dupCount ? '<div class="pf-line"><span>Duplicates (' + (willSkip ? 'skipped' : 'overwrite') + ')</span><span>' + dupCount + ' · ' + fmtGB(dupSize) + '</span></div>' : '') +
+    (pf.differentSizeCount ? '<div class="pf-line"><span>Changed size</span><span>' + pf.differentSizeCount + '</span></div>' : '') +
+    '<div class="pf-line"><span>Will send</span><span>' + sendCount + ' · ' + fmtGB(sendSize) + '</span></div>';
 
   var estBps = (pf.estimatedSpeedBps && pf.estimatedSpeedBps > 0) ? pf.estimatedSpeedBps : (lastSpeedBps || DEFAULT_EST_BPS);
   if (pfEta) {
     if (sendCount === 0) {
-      pfEta.textContent = 'Nothing new to upload — all files already exist.';
+      pfEta.textContent = 'All files already exist at destination.';
     } else {
-      var etaText = 'Estimated time: ' + fmtEta(sendSize, estBps) + ' (at ~' + fmtSpeed(estBps) + ')';
+      var etaText = 'Est. time: ' + fmtEta(sendSize, estBps) + ' (~' + fmtSpeed(estBps) + ')';
       if (willSkip && dupSize > 0) {
         etaText += ' · saves ' + fmtEta(dupSize, estBps);
       }
@@ -753,17 +762,15 @@ function renderPreflight(list) {
   }
 
   var notes = [];
-  if (!pf.checkable) notes.push(pf.note || 'Receiver storage cannot be inspected; no duplicates will be skipped.');
-  else if (willSkip && dupCount) notes.push('Duplicate = same path AND exact byte size (MB/bytes). Those ' + dupCount + ' file(s) will be skipped, not uploaded.');
-  else if (!skipDuplicates) notes.push('Skip duplicates is OFF — all files will be sent, overwriting matching files.');
-  if (willSkip && sendCount === 0) notes.push('Everything already exists at the destination. Uncheck "Skip duplicates" to overwrite all.');
-  if (pf.differentSizeCount) notes.push('Same name with a different size is NOT a duplicate and will be sent.');
+  if (!pf.checkable) notes.push(pf.note || 'Receiver storage cannot be checked; no files will be skipped.');
+  else if (willSkip && sendCount === 0) notes.push('Uncheck "Skip duplicates" to overwrite all.');
+  else if (!skipDuplicates && dupCount) notes.push('Matching files will be overwritten.');
   pfNote.textContent = notes.join(' ');
 
   startSendBtn.disabled = (willSkip && sendCount === 0);
   startSendBtn.textContent = (willSkip && sendCount === 0)
     ? 'Nothing new to send'
-    : 'Start sending (' + sendCount + ' files · ' + fmtGB(sendSize) + ')';
+    : 'Send ' + sendCount + (sendCount === 1 ? ' file' : ' files');
 }
 
 if (pfSkipDup) pfSkipDup.addEventListener('change', function() {
@@ -772,6 +779,9 @@ if (pfSkipDup) pfSkipDup.addEventListener('change', function() {
 });
 if (pfCancelBtn) pfCancelBtn.addEventListener('click', function() {
   preflightBox.classList.remove('active');
+  if (dropZone) dropZone.style.display = '';
+  if (fileInfo && selectedFiles.length) fileInfo.style.display = '';
+  renderSelectedPreview();
   sendBtn.style.display = '';
 });
 
@@ -804,6 +814,10 @@ async function sendFiles(files, options) {
   sendBtn.style.display = 'none';
   stopBtn.style.display = '';
   resendBtn.style.display = 'none';
+  if (dropZone) dropZone.style.display = 'none';
+  if (fileInfo) fileInfo.style.display = 'none';
+  var subStart = document.getElementById('subfolderList');
+  if (subStart) subStart.style.display = 'none';
   retryBtn.disabled = true;
   progressWrap.classList.add('active');
   barFill.style.width = '0%';
@@ -1045,8 +1059,8 @@ async function sendFiles(files, options) {
   resendBtn.textContent = 'Send more';
   var subDone = document.getElementById('subfolderList');
   if (subDone) { subDone.style.display = 'none'; subDone.innerHTML = ''; }
-  fileInfo.innerHTML = '<b>' + completed + ' files</b> processed — pick “Send more files” for the next batch.' +
-    '<br>To <span style="color:#fff">' + escHtml(destPath ? (saveDir + '\\' + destPath.split('/').join('\\')) : (saveDir + ' (root)')) + '</span>';
+  if (dropZone) dropZone.style.display = 'none';
+  if (fileInfo) { fileInfo.innerHTML = ''; fileInfo.style.display = 'none'; }
 }
 
 sendBtn.addEventListener('click', function() {

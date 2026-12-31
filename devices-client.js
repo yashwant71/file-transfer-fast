@@ -425,21 +425,20 @@ function renderPreflight(list) {
   var sendCount = willSkip ? (pf.toSendCount || 0) : total;
   var sendSize = willSkip ? (pf.toSendSize || 0) : totalSize;
 
-  pfDest.textContent = 'Saves to: ' + (pf.destination || saveDisplay());
-  pfSummary.textContent = total + ' selected (' + fmtGB(totalSize) + ')';
+  pfDest.textContent = pf.destination ? ('To: ' + pf.destination) : '';
+  pfSummary.textContent = '';
   pfBreakdown.innerHTML =
-    '<div class="pf-line"><span>Selected</span><span>' + total + ' files · ' + fmtGB(totalSize) + '</span></div>' +
-    '<div class="pf-line dup"><span>Duplicates (same name + exact size)</span><span>' + dupCount + ' files · ' + fmtGB(dupSize) + '</span></div>' +
-    '<div class="pf-line"><span>Duplicates action</span><span>' + (willSkip ? 'SKIP' : 'SEND ALL (overwrite)') + '</span></div>' +
-    (pf.differentSizeCount ? '<div class="pf-line"><span>Same name, different size</span><span>' + pf.differentSizeCount + ' files · will send</span></div>' : '') +
-    '<div class="pf-line"><span>Will actually send</span><span>' + sendCount + ' files · ' + fmtGB(sendSize) + '</span></div>';
+    '<div class="pf-line"><span>Selected</span><span>' + total + ' · ' + fmtGB(totalSize) + '</span></div>' +
+    (dupCount ? '<div class="pf-line dup"><span>Duplicates (' + (willSkip ? 'skipped' : 'overwrite') + ')</span><span>' + dupCount + ' · ' + fmtGB(dupSize) + '</span></div>' : '') +
+    (pf.differentSizeCount ? '<div class="pf-line"><span>Changed size</span><span>' + pf.differentSizeCount + '</span></div>' : '') +
+    '<div class="pf-line"><span>Will send</span><span>' + sendCount + ' · ' + fmtGB(sendSize) + '</span></div>';
 
   var estBps = (pf.estimatedSpeedBps && pf.estimatedSpeedBps > 0) ? pf.estimatedSpeedBps : (lastSpeedBps || DEFAULT_EST_BPS);
   if (pfEta) {
     if (sendCount === 0) {
-      pfEta.textContent = 'Nothing new to upload — all files already exist.';
+      pfEta.textContent = 'All files already exist at destination.';
     } else {
-      var etaText = 'Estimated time: ' + fmtEta(sendSize, estBps) + ' (at ~' + fmtSpeed(estBps) + ')';
+      var etaText = 'Est. time: ' + fmtEta(sendSize, estBps) + ' (~' + fmtSpeed(estBps) + ')';
       if (willSkip && dupSize > 0) {
         etaText += ' · saves ' + fmtEta(dupSize, estBps);
       }
@@ -449,20 +448,18 @@ function renderPreflight(list) {
 
   var notes = [];
   if (!pf.checkable) {
-    notes.push(pf.note || 'Receiver device storage cannot be inspected; no duplicates will be skipped.');
-  } else if (willSkip && dupCount) {
-    notes.push('Duplicate = same path AND exact byte size (MB/bytes). Those ' + dupCount + ' file(s) will be skipped, not uploaded.');
-  } else if (!skipDuplicates) {
-    notes.push('Skip duplicates is OFF — all files will be sent, overwriting matching files.');
+    notes.push(pf.note || 'Receiver storage cannot be checked; no files will be skipped.');
+  } else if (willSkip && sendCount === 0) {
+    notes.push('Uncheck "Skip duplicates" to overwrite all.');
+  } else if (!skipDuplicates && dupCount) {
+    notes.push('Matching files will be overwritten.');
   }
-  if (willSkip && sendCount === 0) notes.push('Everything already exists at the destination. Uncheck "Skip duplicates" to overwrite all.');
-  if (pf.differentSizeCount) notes.push('Same name with a different size is NOT a duplicate and will be sent.');
   pfNote.textContent = notes.join(' ');
 
   sendBtn.disabled = (willSkip && sendCount === 0);
   sendBtn.textContent = (willSkip && sendCount === 0)
     ? 'Nothing new to send'
-    : 'Start sending (' + sendCount + ' files · ' + fmtGB(sendSize) + ')';
+    : 'Send ' + sendCount + (sendCount === 1 ? ' file' : ' files');
 }
 
 if (pfSkipDup) pfSkipDup.addEventListener('change', function() {
@@ -524,8 +521,14 @@ function renderHistory() {
         : '<span class="pp">' + destHtml + '</span>') +
       '</div>';
     if (active) {
-      var pct = e.size > 0 ? Math.round((Math.min(e.live, e.size) / e.size) * 100) : 0;
+      var doneBytes = Math.min(e.live || 0, e.size || 0);
+      var leftBytes = Math.max(0, (e.size || 0) - doneBytes);
+      var pct = e.size > 0 ? Math.round((doneBytes / e.size) * 100) : 0;
+      var doneFiles = (typeof e.doneCount === 'number') ? e.doneCount : 0;
+      var fileProg = e.count > 1 ? (doneFiles + '/' + e.count + ' files') : (pct + '%');
       html += '<div class="bar"><i style="width:' + pct + '%"></i></div>';
+      html += '<div class="prog"><span>' + pct + '% · ' + fmtGB(doneBytes) + ' / ' + fmtGB(e.size || 0) + '</span>' +
+        '<span>' + (e.count > 1 ? (fileProg + ' · ') : '') + fmtGB(leftBytes) + ' left</span></div>';
     }
     if (e.dir === 'up' && e.status === 'sending') {
       html += '<div class="acts"><button class="ghost" data-stop="' + e.key + '">Stop</button></div>';
@@ -726,6 +729,7 @@ async function startSend() {
           await uploadFileXHR(url, item._file, function(ld) { item._loaded = ld; });
           clientLog('single ok '+item.name+' '+fmtGB(item._file.size));
           item._loaded = 0; completed++; sentBytes += item.size;
+          entry.doneCount = completed;
           entry.live = Math.min(sentBytes, bytesTotal);
           var nowT = Date.now();
           if (completed === list.length || (nowT - (entry._lastRenderT || 0) > 250)) {
@@ -744,6 +748,7 @@ async function startSend() {
             continue;
           }
           completed++; sentBytes += item.size;
+          entry.doneCount = completed;
           entry._failed = (entry._failed || 0) + 1;
           tick();
           return;
@@ -863,10 +868,12 @@ async function pollIncoming() {
       if (t.status === 'completed') {
         e.status = 'done';
         e.live = e.size;
+        e.doneCount = e.count;
         e.path = saveDisplay();
       } else if (t.status === 'ready') {
         e.status = 'ready';
         e.live = e.size;
+        e.doneCount = e.count;
         e.path = saveDisplay();
         if (!isHostDevice) queuePhoneDownloads(e, e.files || []);
       } else if (t.status === 'accepted') {
@@ -881,6 +888,7 @@ async function pollIncoming() {
             if (inst < 0) inst = 0;
             var avg = (now - e._t0) / 1000 > 0 ? b / ((now - e._t0) / 1000) : 0;
             e.live = Math.min(b, e.size);
+            if (typeof d.uploadedCount === 'number') e.doneCount = d.uploadedCount;
             e.speed = (e.live < e.size && inst > 0) ? inst : avg;
             if (e.speed > e.peak) e.peak = e.speed;
             e._lastB = b; e._lastT = now;
@@ -1319,6 +1327,9 @@ function connectEvents() {
         }
       } catch(e) {}
     };
+    es.addEventListener('transfers', function() {
+      pollIncoming();
+    });
   } catch(e) {}
 }
 
@@ -1329,7 +1340,10 @@ registerDevice();
 connectEvents();
 setInterval(sendHeartbeat, 8000);
 setInterval(function() { if (!transferActive) fetchDevices(); }, 4000);
-setInterval(pollIncoming, 2500);
+setInterval(pollIncoming, 2000);
+setInterval(function() {
+  if (history.some(function(e) { return e.status === 'receiving'; })) pollIncoming();
+}, 700);
 setInterval(pollPreflightRequests, 2500);
 setInterval(function() {
   var anyLive = history.some(function(e) { return e.status === 'sending' || e.status === 'receiving'; });
