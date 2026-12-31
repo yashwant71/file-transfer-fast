@@ -211,7 +211,7 @@ let failedFiles = [];
 let stats = { saved: 0, skipped: 0, failed: 0, savedBytes: 0, skippedBytes: 0, failedBytes: 0 };
 
 const devices = new Map();
-const DEVICE_TIMEOUT = 30000;
+const DEVICE_TIMEOUT = 120000; // 2 min so phones picking big files or uploading never drop off
 
 function registerDevice(deviceInfo) {
   const id = deviceInfo.id || generateId();
@@ -328,7 +328,34 @@ function getIncomingTransfers(deviceId) {
   // Recently completed stay visible so receivers see what landed,
   // even if the whole transfer finished between two polls.
   return transfers.filter(t => t.status === 'pending' || t.status === 'accepted' || t.status === 'ready' ||
-    (t.status === 'completed' && now - (t.completedAt || 0) < 10 * 60 * 1000));
+    (t.status === 'completed' && now - (t.completedAt || 0) < 10 * 60 * 1000)).map(t => ({
+      ...t,
+      receivedBytes: getTransferReceivedBytes(t),
+      uploadedCount: new Set((t.uploadedFiles || []).map(x => x.name)).size
+    }));
+}
+
+function getTransferReceivedBytes(transfer) {
+  if (!transfer) return 0;
+  let doneBytes = 0;
+  const doneNames = new Set();
+  if (Array.isArray(transfer.uploadedFiles)) {
+    for (const f of transfer.uploadedFiles) {
+      if (!doneNames.has(f.name)) {
+        doneNames.add(f.name);
+        doneBytes += Number(f.size) || 0;
+      }
+    }
+  }
+  let inFlightBytes = 0;
+  if (transfer._inFlight instanceof Map) {
+    for (const [name, b] of transfer._inFlight) {
+      if (!doneNames.has(name)) inFlightBytes += Number(b) || 0;
+    }
+  }
+  const computed = doneBytes + inFlightBytes;
+  const fallback = Number(transfer.receivedBytes) || 0;
+  return Math.max(computed, doneBytes) || fallback;
 }
 
 function markTransferDelivered(deviceId, transferId) {
@@ -342,9 +369,11 @@ function markTransferDelivered(deviceId, transferId) {
 function markTransferFileDone(transfer, filename, fsize, isSendingToRemote) {
   if (!transfer) return;
   if (!transfer.uploadedFiles) transfer.uploadedFiles = [];
+  if (transfer._inFlight instanceof Map) transfer._inFlight.delete(filename);
   const at = transfer.uploadedFiles.findIndex(x => x.name === filename);
   if (at >= 0) transfer.uploadedFiles[at] = { name: filename, size: fsize };
   else transfer.uploadedFiles.push({ name: filename, size: fsize });
+  transfer.receivedBytes = getTransferReceivedBytes(transfer);
   // Use unique-name count for completion (retry of same file should not advance it)
   const uniq = new Set(transfer.uploadedFiles.map(x => x.name)).size;
   const needed = (transfer.files || []).length;
@@ -353,6 +382,8 @@ function markTransferFileDone(transfer, filename, fsize, isSendingToRemote) {
     transfer.status = isSendingToRemote ? 'ready' : 'completed';
     transfer.completedAt = Date.now();
     addLog('Transfer ' + (isSendingToRemote ? 'ready for download' : 'completed') + ': ' + uniq + '/' + needed + ' files', 'info');
+    try { sseBroadcastTransfers(); } catch(e) {}
+  } else {
     try { sseBroadcastTransfers(); } catch(e) {}
   }
 }
@@ -1292,7 +1323,7 @@ const requestHandler = (req, res) => {
         files: transfer.files,
         uploadedFiles: transfer.uploadedFiles || [],
         uploadedCount: new Set((transfer.uploadedFiles || []).map(x => x.name)).size,
-        receivedBytes: transfer.receivedBytes || 0,
+        receivedBytes: getTransferReceivedBytes(transfer),
         totalSize: transfer.totalSize || 0
       }));
       return;
@@ -1459,7 +1490,8 @@ const requestHandler = (req, res) => {
     req.on('data', c => body += c);
     req.on('end', () => {
       try {
-        const { targetDeviceId, files, senderId, skippedCount, skippedBytes, skipDuplicates } = JSON.parse(body || '{}');
+        const { targetDeviceId, files, senderId, senderName, skippedCount, skippedBytes, skipDuplicates } = JSON.parse(body || '{}');
+        if (senderId) updateDeviceHeartbeat(senderId);
         const targetDevice = devices.get(targetDeviceId);
         if (!targetDevice) {
           addLog('QUEUE FAIL: target ' + targetDeviceId + ' not found', 'error');
@@ -1469,10 +1501,11 @@ const requestHandler = (req, res) => {
           return;
         }
         const senderDevice = devices.get(senderId);
+        const resolvedSenderName = (senderDevice && senderDevice.name) || senderName || 'Device';
         const total = (files || []).reduce((s, f) => s + (f.size || 0), 0);
         const transfer = queueIncomingTransfer(targetDeviceId, {
           senderId,
-          senderName: senderDevice ? senderDevice.name : 'Unknown Device',
+          senderName: resolvedSenderName,
           targetDeviceId,
           targetDeviceName: targetDevice.name,
           files: files || [],
@@ -1917,7 +1950,9 @@ async function handleUpload(req, res, url) {
   const filename = decodeURIComponent(url.searchParams.get('name') || 'unnamed');
   const fileSize = parseInt(url.searchParams.get('size') || '0', 10);
   const transferId = url.searchParams.get('transferId');
+  const senderId = url.searchParams.get('senderId');
   const skipDuplicates = url.searchParams.get('skipDuplicates') === '1';
+  if (senderId) updateDeviceHeartbeat(senderId);
 
   let foundTransfer = null;
   if (transferId) {
@@ -1972,17 +2007,29 @@ async function handleUpload(req, res, url) {
   }
 
 
-  // Count body bytes for live progress (both chunked and single)
+  // Count body bytes accurately per file (retries never double-count)
   if (foundTransfer) {
-    if (typeof foundTransfer.receivedBytes !== 'number') foundTransfer.receivedBytes = 0;
-    req.on('data', (chunk) => { foundTransfer.receivedBytes += chunk.length; });
+    if (!(foundTransfer._inFlight instanceof Map)) foundTransfer._inFlight = new Map();
+    let fileReceived = 0;
+    foundTransfer._inFlight.set(filename, 0);
+    let lastPush = 0;
+    req.on('data', (chunk) => {
+      fileReceived += chunk.length;
+      foundTransfer._inFlight.set(filename, fileReceived);
+      foundTransfer.receivedBytes = getTransferReceivedBytes(foundTransfer);
+      const now = Date.now();
+      if (now - lastPush > 750) {
+        lastPush = now;
+        if (foundTransfer.senderId) updateDeviceHeartbeat(foundTransfer.senderId);
+      }
+    });
   }
 
   setImmediate(() => console.log('[UPLOAD] Receiving: ' + filename + ' (' + fmtBytes(fileSize) + ')'));
 
-  // High performance write stream: 512KB buffer, no fsync on every write
+  // High performance write stream: 4 MB buffer for fast sustained Wi-Fi writes
   const ws = fs.createWriteStream(savePath, {
-    highWaterMark: 512 * 1024,
+    highWaterMark: 4 * 1024 * 1024,
     flags: 'w'
   });
   let uploadDone = false;
@@ -1990,6 +2037,10 @@ async function handleUpload(req, res, url) {
   function failOnce(fsize, reason, code) {
     if (uploadFailed) return;
     uploadFailed = true;
+    if (foundTransfer && foundTransfer._inFlight instanceof Map) {
+      foundTransfer._inFlight.delete(filename);
+      foundTransfer.receivedBytes = getTransferReceivedBytes(foundTransfer);
+    }
     stats.failed++;
     stats.failedBytes += fsize;
     failedFiles.push({ file: filename, reason });
@@ -2025,6 +2076,10 @@ async function handleUpload(req, res, url) {
   // Clean partial file on abort/close — do not send 499 here (would race with normal finish)
   req.on('aborted', () => {
     if (uploadDone || uploadFailed) return;
+    if (foundTransfer && foundTransfer._inFlight instanceof Map) {
+      foundTransfer._inFlight.delete(filename);
+      foundTransfer.receivedBytes = getTransferReceivedBytes(foundTransfer);
+    }
     try { ws.destroy(); } catch(e) {}
     try { fs.unlinkSync(savePath); } catch(e) {}
   });
@@ -2097,11 +2152,15 @@ function validateBrowserJS() {
 validateBrowserJS();
 
 (async () => {
-  // TCP optimizations for HTTP
+  // TCP optimizations & disabled request timeouts for huge video uploads over Wi-Fi
   httpServer.keepAliveTimeout = 60000;
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 0;
+  httpServer.timeout = 0;
   httpServer.on('connection', (socket) => {
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 60000);
+    socket.setTimeout(0);
   });
 
   // Start HTTP engine immediately on port 8001
@@ -2117,11 +2176,15 @@ validateBrowserJS();
     const tlsOptions = await getTlsOptions();
     const httpsServer = https.createServer(tlsOptions, requestHandler);
 
-    // TCP optimizations for high throughput
+    // TCP optimizations & disabled request timeouts for high throughput
     httpsServer.keepAliveTimeout = 60000;
+    httpsServer.requestTimeout = 0;
+    httpsServer.headersTimeout = 0;
+    httpsServer.timeout = 0;
     httpsServer.on('connection', (socket) => {
       socket.setNoDelay(true);           // Disable Nagle's algorithm
       socket.setKeepAlive(true, 60000);  // Keep connections alive
+      socket.setTimeout(0);
     });
 
     httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {

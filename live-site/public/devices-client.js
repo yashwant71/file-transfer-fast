@@ -715,16 +715,22 @@ async function startSend() {
   }
   var uiTimer = setInterval(function() { if (transferActive && entry.status === 'sending') tick(); }, 500);
 
-  function spawn(conn) {
-    var active = 0, idx = 0;
+  function spawnAdaptive() {
+    var active = 0, activeBytes = 0, activeLarge = 0, idx = 0;
+    function maxAllowed(nextSize) {
+      if (nextSize >= 50 * 1024 * 1024) return 2;   // huge videos: 2 parallel avoids Wi-Fi/disk thrashing
+      if (nextSize >= 10 * 1024 * 1024) return 3;   // medium files: 3 parallel
+      return 6;                                     // small files: 6 parallel kills HTTP latency
+    }
     async function one(item) {
       if (!transferActive) return;
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 3; attempt++) {
         if (!transferActive) return;
         try {
           clientLog('single start '+item.name+' '+fmtGB(item._file.size));
           var url = '/upload?name=' + encodeURIComponent(item.name) + '&size=' + item.size +
             (entry.transferId ? '&transferId=' + encodeURIComponent(entry.transferId) : '') +
+            '&senderId=' + encodeURIComponent(myDeviceId) +
             '&skipDuplicates=' + (willSkip ? '1' : '0');
           await uploadFileXHR(url, item._file, function(ld) { item._loaded = ld; });
           clientLog('single ok '+item.name+' '+fmtGB(item._file.size));
@@ -742,9 +748,9 @@ async function startSend() {
           item._loaded = 0;
           if (err.name === 'AbortError') { transferActive = false; throw err; }
           const retriable = (err.message === 'Network error' || err.name === 'TypeError' || /Network/.test(err.message) || err.status >= 500);
-          if (retriable && attempt === 0) {
+          if (retriable && attempt < 2) {
             clientLog('single retry '+item.name);
-            await new Promise(r => setTimeout(r, 700));
+            await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
             continue;
           }
           completed++; sentBytes += item.size;
@@ -759,10 +765,24 @@ async function startSend() {
       function next() {
         if (!transferActive) return fin();
         if (idx >= list.length) { if (active === 0) fin(); return; }
-        while (active < conn && idx < list.length) {
-          if (!transferActive) break;
+        while (idx < list.length && transferActive) {
+          var nextItem = list[idx];
+          var isLarge = nextItem.size >= 50 * 1024 * 1024;
+          var cap = maxAllowed(nextItem.size);
+          if (active >= cap) break;
+          if (isLarge && activeLarge >= 2) break;
+          if (active > 0 && activeBytes >= 150 * 1024 * 1024 && active >= 2) break;
+          idx++;
           active++;
-          one(list[idx++]).then(function() { active--; next(); }, function() { active--; next(); });
+          activeBytes += nextItem.size;
+          if (isLarge) activeLarge++;
+          (function(it, lg) {
+            one(it).then(function() {
+              active--; activeBytes -= it.size; if (lg) activeLarge--; next();
+            }, function() {
+              active--; activeBytes -= it.size; if (lg) activeLarge--; next();
+            });
+          })(nextItem, isLarge);
         }
       }
       function fin() {
@@ -778,7 +798,7 @@ async function startSend() {
     var resp = await fetch('/send-to-device', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        targetDeviceId: target.id, senderId: myDeviceId,
+        targetDeviceId: target.id, senderId: myDeviceId, senderName: myDeviceName,
         files: list.map(function(f) { return { name: f.name, size: f.size }; }),
         skipDuplicates: willSkip,
         skippedCount: skippedCount,
@@ -792,8 +812,8 @@ async function startSend() {
     // Server auto-accepts — upload starts immediately, no waiting.
     entry.status = 'sending';
     renderHistory();
-    clientLog('spawn start ' + list.length + ' files, 6 par, chunked=' + list.some(x=>x._file.size>16*1024*1024));
-    await spawn(6);
+    clientLog('spawn start ' + list.length + ' files (adaptive 6/3/2)');
+    await spawnAdaptive();
     clientLog('spawn done ok=' + completed + '/' + list.length + ' failed=' + (entry._failed||0));
   } catch(e) {
     clientLog('queue/upload error: ' + (e.message||e));
@@ -878,29 +898,39 @@ async function pollIncoming() {
         if (!isHostDevice) queuePhoneDownloads(e, e.files || []);
       } else if (t.status === 'accepted') {
         if (e.status !== 'receiving') { e.status = 'receiving'; e._t0 = e._t0 || Date.now(); }
+        // Fast path: update directly from /incoming payload immediately (no extra wait!)
+        if (typeof t.receivedBytes === 'number') {
+          var b0 = t.receivedBytes;
+          var now0 = Date.now(), dt0 = (now0 - (e._lastT || now0)) / 1000;
+          var inst0 = dt0 > 0 ? (b0 - (e._lastB || 0)) / dt0 : 0;
+          if (inst0 < 0) inst0 = 0;
+          var avg0 = (now0 - (e._t0 || now0)) / 1000 > 0 ? b0 / ((now0 - (e._t0 || now0)) / 1000) : 0;
+          e.live = Math.min(b0, e.size);
+          if (typeof t.uploadedCount === 'number') e.doneCount = t.uploadedCount;
+          if (inst0 > 0 || avg0 > 0) e.speed = (e.live < e.size && inst0 > 0) ? inst0 : avg0;
+          if (e.speed > (e.peak || 0)) e.peak = e.speed;
+          e._lastB = b0; e._lastT = now0;
+        }
         try {
           var r = await fetch('/transfer-status?transferId=' + encodeURIComponent(t.id));
           if (r.ok) {
             var d = await r.json();
             var b = d.receivedBytes || 0;
-            var now = Date.now(), dt = (now - e._lastT) / 1000;
-            var inst = dt > 0 ? (b - e._lastB) / dt : 0;
+            var now = Date.now(), dt = (now - (e._lastT || now)) / 1000;
+            var inst = dt > 0 ? (b - (e._lastB || 0)) / dt : 0;
             if (inst < 0) inst = 0;
-            var avg = (now - e._t0) / 1000 > 0 ? b / ((now - e._t0) / 1000) : 0;
+            var avg = (now - (e._t0 || now)) / 1000 > 0 ? b / ((now - (e._t0 || now)) / 1000) : 0;
             e.live = Math.min(b, e.size);
             if (typeof d.uploadedCount === 'number') e.doneCount = d.uploadedCount;
-            e.speed = (e.live < e.size && inst > 0) ? inst : avg;
-            if (e.speed > e.peak) e.peak = e.speed;
-            e._lastB = b; e._lastT = now;
-            // Trust the server's terminal status even if t.status was still 'accepted'
-            // when we polled /incoming — the status can flip to completed/ready
-            // between the two requests.
+            if (inst > 0 || avg > 0) e.speed = (e.live < e.size && inst > 0) ? inst : avg;
+            if (e.speed > (e.peak || 0)) e.peak = e.speed;
+            if (b !== e._lastB) { e._lastB = b; e._lastT = now; }
             if (d.status === 'ready' || d.status === 'completed') {
               e.status = d.status === 'ready' ? 'ready' : 'done';
               e.live = e.size;
+              e.doneCount = e.count;
               e.speed = 0;
               e.path = saveDisplay();
-              // Incremental: start each file as it lands (overlap upload+download)
               if (!isHostDevice && d.uploadedFiles && d.uploadedFiles.length) {
                 queuePhoneDownloads(e, d.uploadedFiles);
               }
@@ -913,6 +943,14 @@ async function pollIncoming() {
             }
           }
         } catch(err) {}
+      }
+    }
+    // Clear any stale 'receiving' entries restored from localStorage that the server no longer tracks
+    for (var j = 0; j < history.length; j++) {
+      var h = history[j];
+      if (h.dir === 'down' && h.status === 'receiving' && h.transferId && !seen[h.transferId]) {
+        h.status = 'stopped';
+        h.speed = 0;
       }
     }
     renderHistory();

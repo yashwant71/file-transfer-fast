@@ -911,111 +911,127 @@ async function sendFiles(files, options) {
     });
   }
 
-  var CONCURRENCY = 6;
-  var MAX_CONCURRENCY = 12;
-  var activeWorkers = 0;
-  var idx = 0;
-  var lastSpeedCheck = Date.now();
-  var lastSpeedBytes = 0;
+  // Register batch with host PC so the receiver dashboard shows live progress too
+  var activeTransferId = null;
+  try {
+    var dRes = await fetch('/devices');
+    if (dRes.ok) {
+      var devs = await dRes.json();
+      var hostDev = Array.isArray(devs) ? devs.find(function(d) { return d.isHost; }) : null;
+      if (hostDev) {
+        var qRes = await fetch('/send-to-device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targetDeviceId: hostDev.id,
+            senderId: 'direct_sender',
+            senderName: 'Direct Upload',
+            files: missingFiles.map(function(f) { return { name: f.name, size: f.size }; }),
+            skipDuplicates: willSkip,
+            skippedCount: skippedCount,
+            skippedBytes: skippedBytes
+          })
+        });
+        if (qRes.ok) {
+          var qData = await qRes.json();
+          if (qData && qData.transferId) activeTransferId = qData.transferId;
+        }
+      }
+    }
+  } catch(e) {}
 
-  statusText.textContent = 'Sending ' + total + ' files (' + CONCURRENCY + ' parallel)...';
+  // Smart adaptive concurrency: 6 parallel for small files, 3 for medium, 2 for huge videos
+  var queue = missingFiles.slice();
+  var activeWorkers = 0;
+  var activeBytes = 0;
+  var activeLarge = 0;
   var lastUIUpdate = Date.now();
 
-  function spawnWorker() {
-    if (!transferActive || activeWorkers >= CONCURRENCY || idx >= missingFiles.length) return;
-    activeWorkers++;
-    uploadOne().then(function() {
-      activeWorkers--;
-      if (transferActive) spawnWorker();
-    }, function() {
-      activeWorkers--;
-      if (transferActive) spawnWorker();
-    });
+  function maxAllowed(nextSize) {
+    if (nextSize >= 50 * 1024 * 1024) return 2;
+    if (nextSize >= 10 * 1024 * 1024) return 3;
+    return 6;
   }
 
-  async function uploadOne() {
-    while (idx < missingFiles.length) {
-      if (!transferActive) return;
-      var item = missingFiles[idx++];
-      item._loaded = 0;
-      try {
-        var upUrl = '/upload?name=' + encodeURIComponent(item.name) + '&size=' + item.size +
-          '&skipDuplicates=' + (willSkip ? '1' : '0');
-        var result = await uploadFileXHR(upUrl, item._file, item);
-        item._loaded = 0;
-        completed++;
-        bytesSent += item.size;
-        var now = Date.now();
+  statusText.textContent = 'Sending ' + total + ' files (smart parallel)...';
 
-        // Speed check every 3 seconds (uses live bytes incl. in-flight)
-        if (now - lastSpeedCheck > 3000) {
-          var liveNow = liveBytes();
-          var recentBytes = liveNow - lastSpeedBytes;
-          var recentSpeed = recentBytes / ((now - lastSpeedCheck) / 1000);
-          lastSpeedBytes = liveNow;
-          lastSpeedCheck = now;
+  function pump() {
+    while (queue.length && transferActive) {
+      var nextItem = queue[0];
+      var isLarge = nextItem.size >= 50 * 1024 * 1024;
+      var cap = maxAllowed(nextItem.size);
+      if (activeWorkers >= cap) break;
+      if (isLarge && activeLarge >= 2) break;
+      if (activeWorkers > 0 && activeBytes >= 150 * 1024 * 1024 && activeWorkers >= 2) break;
 
-          // If speed dropped below 500 KB/s, boost concurrency
-          if (recentSpeed < 0.5 * 1024 * 1024 && activeWorkers < MAX_CONCURRENCY) {
-            CONCURRENCY = Math.min(CONCURRENCY + 4, MAX_CONCURRENCY);
-            allLogs.push({ time: new Date().toLocaleTimeString(), msg: 'Slow speed (' + fmtSpeed(recentSpeed) + '), boosting to ' + CONCURRENCY + ' workers', type: 'info', size: 0, dedupKey: '' });
-            renderLogs();
-            // Spawn extra workers immediately
-            for (var i = 0; i < 4 && activeWorkers < CONCURRENCY; i++) spawnWorker();
-          }
-        }
+      queue.shift();
+      activeWorkers++;
+      activeBytes += nextItem.size;
+      if (isLarge) activeLarge++;
 
-        if (now - lastUIUpdate > 500 || completed === total) {
-          updateUI();
-          lastUIUpdate = now;
-        }
-      } catch(err) {
-        item._loaded = 0;
-        if (err.name === 'AbortError') {
-          statusText.textContent = 'Stopped — hit Retry to continue with the same files.';
-          statusText.style.color = '#fff';
-          stopBtn.style.display = 'none';
-          transferActive = false;
-          try { clearInterval(uiTimer); } catch(e) {}
-          sendBtn.style.display = '';
-          sendBtn.disabled = false;
-          sendBtn.textContent = 'Retry Send';
-          return;
-        }
-        // Server down / network error — stop everything
-        if (err instanceof TypeError && !transferActive) return;
-        if (err instanceof TypeError) {
-          transferActive = false;
-          try { clearInterval(uiTimer); } catch(e) {}
-          CONCURRENCY = 0;
-          statusText.innerHTML = 'Server unreachable. Check if server is running.<br>' + completed + ' / ' + total + ' sent before disconnect.';
-          statusText.style.color = '#fff';
-          stopBtn.style.display = 'none';
-          sendBtn.style.display = '';
-          sendBtn.disabled = false;
-          sendBtn.textContent = 'Retry Send';
-          return;
-        }
-        // Retry once for network errors
-        if ((err.message === 'Network error' || err.name === 'TypeError') && !item._retried) {
-          item._retried = true;
-          idx--; // re-queue
-          return;
-        }
-        completed++;
-        bytesSent += item.size;
-        localFailed.push({ file: item._file, reason: err.message });
-        updateUI();
-      }
+      (function(item, lg) {
+        uploadOne(item).then(function() {
+          activeWorkers--;
+          activeBytes -= item.size;
+          if (lg) activeLarge--;
+          if (transferActive) pump();
+        }, function() {
+          activeWorkers--;
+          activeBytes -= item.size;
+          if (lg) activeLarge--;
+          if (transferActive) pump();
+        });
+      })(nextItem, isLarge);
     }
   }
 
-  // Start all workers immediately for max throughput
-  for (var w = 0; w < CONCURRENCY; w++) spawnWorker();
-  // Wait until all items are picked up and all workers finish
+  async function uploadOne(item) {
+    if (!transferActive) return;
+    item._loaded = 0;
+    try {
+      var upUrl = '/upload?name=' + encodeURIComponent(item.name) + '&size=' + item.size +
+        (activeTransferId ? '&transferId=' + encodeURIComponent(activeTransferId) : '') +
+        '&skipDuplicates=' + (willSkip ? '1' : '0');
+      await uploadFileXHR(upUrl, item._file, item);
+      item._loaded = 0;
+      completed++;
+      bytesSent += item.size;
+      var now = Date.now();
+      if (now - lastUIUpdate > 300 || completed === total) {
+        updateUI();
+        lastUIUpdate = now;
+      }
+    } catch(err) {
+      item._loaded = 0;
+      if (err.name === 'AbortError') {
+        statusText.textContent = 'Stopped — hit Retry to continue with the same files.';
+        statusText.style.color = '#fff';
+        stopBtn.style.display = 'none';
+        transferActive = false;
+        try { clearInterval(uiTimer); } catch(e) {}
+        sendBtn.style.display = '';
+        sendBtn.disabled = false;
+        sendBtn.textContent = 'Retry Send';
+        return;
+      }
+      // Safe retry queue (never uses idx--, so the same file is NEVER uploaded multiple times at once)
+      if ((err.message === 'Network error' || err.name === 'TypeError' || (err.status && err.status >= 500)) && (item._retries || 0) < 2) {
+        item._retries = (item._retries || 0) + 1;
+        await new Promise(function(r) { setTimeout(r, 800 * item._retries); });
+        if (transferActive) queue.push(item);
+        return;
+      }
+      completed++;
+      bytesSent += item.size;
+      localFailed.push({ file: item._file, reason: err.message });
+      updateUI();
+    }
+  }
+
+  pump();
   await new Promise(function(resolve) {
     var check = setInterval(function() {
-      if (idx >= missingFiles.length && activeWorkers === 0) { clearInterval(check); resolve(); }
+      if (!transferActive || (queue.length === 0 && activeWorkers === 0)) { clearInterval(check); resolve(); }
     }, 100);
   });
 
