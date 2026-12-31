@@ -2007,7 +2007,7 @@ async function handleUpload(req, res, url) {
   }
 
 
-  // Count body bytes accurately per file (retries never double-count)
+  // Count body bytes in O(1) per TCP chunk (retries never double-count; no per-packet Set allocation)
   if (foundTransfer) {
     if (!(foundTransfer._inFlight instanceof Map)) foundTransfer._inFlight = new Map();
     let fileReceived = 0;
@@ -2016,10 +2016,10 @@ async function handleUpload(req, res, url) {
     req.on('data', (chunk) => {
       fileReceived += chunk.length;
       foundTransfer._inFlight.set(filename, fileReceived);
-      foundTransfer.receivedBytes = getTransferReceivedBytes(foundTransfer);
       const now = Date.now();
       if (now - lastPush > 750) {
         lastPush = now;
+        foundTransfer.receivedBytes = getTransferReceivedBytes(foundTransfer);
         if (foundTransfer.senderId) updateDeviceHeartbeat(foundTransfer.senderId);
       }
     });

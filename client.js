@@ -940,48 +940,27 @@ async function sendFiles(files, options) {
     }
   } catch(e) {}
 
-  // Smart adaptive concurrency: 6 parallel for small files, 3 for medium, 2 for huge videos
+  // Full 6 parallel connections (HTTP/1.1 max per host) so per-socket Wi-Fi throttling never caps speed
   var queue = missingFiles.slice();
   var activeWorkers = 0;
-  var activeBytes = 0;
-  var activeLarge = 0;
+  var CONCURRENCY = 6;
   var lastUIUpdate = Date.now();
 
-  function maxAllowed(nextSize) {
-    if (nextSize >= 50 * 1024 * 1024) return 2;
-    if (nextSize >= 10 * 1024 * 1024) return 3;
-    return 6;
-  }
-
-  statusText.textContent = 'Sending ' + total + ' files (smart parallel)...';
+  statusText.textContent = 'Sending ' + total + ' files (' + CONCURRENCY + ' parallel)...';
 
   function pump() {
-    while (queue.length && transferActive) {
-      var nextItem = queue[0];
-      var isLarge = nextItem.size >= 50 * 1024 * 1024;
-      var cap = maxAllowed(nextItem.size);
-      if (activeWorkers >= cap) break;
-      if (isLarge && activeLarge >= 2) break;
-      if (activeWorkers > 0 && activeBytes >= 150 * 1024 * 1024 && activeWorkers >= 2) break;
-
-      queue.shift();
+    while (queue.length && activeWorkers < CONCURRENCY && transferActive) {
+      var item = queue.shift();
       activeWorkers++;
-      activeBytes += nextItem.size;
-      if (isLarge) activeLarge++;
-
-      (function(item, lg) {
-        uploadOne(item).then(function() {
+      (function(it) {
+        uploadOne(it).then(function() {
           activeWorkers--;
-          activeBytes -= item.size;
-          if (lg) activeLarge--;
           if (transferActive) pump();
         }, function() {
           activeWorkers--;
-          activeBytes -= item.size;
-          if (lg) activeLarge--;
           if (transferActive) pump();
         });
-      })(nextItem, isLarge);
+      })(item);
     }
   }
 

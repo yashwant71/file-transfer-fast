@@ -716,12 +716,7 @@ async function startSend() {
   var uiTimer = setInterval(function() { if (transferActive && entry.status === 'sending') tick(); }, 500);
 
   function spawnAdaptive() {
-    var active = 0, activeBytes = 0, activeLarge = 0, idx = 0;
-    function maxAllowed(nextSize) {
-      if (nextSize >= 50 * 1024 * 1024) return 2;   // huge videos: 2 parallel avoids Wi-Fi/disk thrashing
-      if (nextSize >= 10 * 1024 * 1024) return 3;   // medium files: 3 parallel
-      return 6;                                     // small files: 6 parallel kills HTTP latency
-    }
+    var active = 0, idx = 0, CONCURRENCY = 6;
     async function one(item) {
       if (!transferActive) return;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -765,24 +760,12 @@ async function startSend() {
       function next() {
         if (!transferActive) return fin();
         if (idx >= list.length) { if (active === 0) fin(); return; }
-        while (idx < list.length && transferActive) {
-          var nextItem = list[idx];
-          var isLarge = nextItem.size >= 50 * 1024 * 1024;
-          var cap = maxAllowed(nextItem.size);
-          if (active >= cap) break;
-          if (isLarge && activeLarge >= 2) break;
-          if (active > 0 && activeBytes >= 150 * 1024 * 1024 && active >= 2) break;
-          idx++;
+        while (idx < list.length && active < CONCURRENCY && transferActive) {
+          var nextItem = list[idx++];
           active++;
-          activeBytes += nextItem.size;
-          if (isLarge) activeLarge++;
-          (function(it, lg) {
-            one(it).then(function() {
-              active--; activeBytes -= it.size; if (lg) activeLarge--; next();
-            }, function() {
-              active--; activeBytes -= it.size; if (lg) activeLarge--; next();
-            });
-          })(nextItem, isLarge);
+          (function(it) {
+            one(it).then(function() { active--; next(); }, function() { active--; next(); });
+          })(nextItem);
         }
       }
       function fin() {
@@ -812,7 +795,7 @@ async function startSend() {
     // Server auto-accepts — upload starts immediately, no waiting.
     entry.status = 'sending';
     renderHistory();
-    clientLog('spawn start ' + list.length + ' files (adaptive 6/3/2)');
+    clientLog('spawn start ' + list.length + ' files (6 par)');
     await spawnAdaptive();
     clientLog('spawn done ok=' + completed + '/' + list.length + ' failed=' + (entry._failed||0));
   } catch(e) {
